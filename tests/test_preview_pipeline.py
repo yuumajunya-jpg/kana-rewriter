@@ -67,6 +67,16 @@ class PreviewPipelineTests(unittest.TestCase):
             connection.recv.return_value = (first, '三')
             poll()
             window.show.assert_called_with('三', 10, 20, 'さんぽ')
+            current, region = connection.send.call_args.args[0]
+            connection.send.reset_mock()
+            connection.poll.side_effect = [True, False]
+            connection.recv.return_value = ('refresh', first)
+            poll()
+            connection.send.assert_not_called()
+            connection.poll.side_effect = [True, False]
+            connection.recv.return_value = ('refresh', current)
+            poll()
+            connection.send.assert_called_once_with((current, region))
             # Input ends while a result exists: both lines must disappear.
             shared['output']['value'] = (time.monotonic(), None)
             connection.poll.side_effect = None
@@ -77,6 +87,35 @@ class PreviewPipelineTests(unittest.TestCase):
                 patch('kana_rewriter.preview.threading.Thread', side_effect=make_thread), \
                 patch('kana_rewriter.preview_window.PreviewWindow', return_value=window) as create:
             _preview_window(Config(), connection, reader)
+
+    def test_temporary_draw_failure_does_not_close_preview(self):
+        connection, window = Mock(), Mock()
+        connection.poll.return_value = False
+        window.user.GetForegroundWindow.return_value = 1
+        window.show.side_effect = [OSError('display changed'), OSError('still changing'), None]
+
+        def reader(config, output, stop):
+            target = PreviewTarget('', 'さんぽ', '')
+            output['value'] = (time.monotonic(), ('key', target, 10, 20, 1, 'session'))
+
+        def make_thread(*, target, **kwargs):
+            return Mock(start=target)
+
+        def run():
+            poll = create.call_args.args[0]
+            for _ in range(3):
+                poll()
+
+        window.run.side_effect = run
+        with patch.dict(sys.modules, {'comtypes': Mock()}), \
+                patch('kana_rewriter.preview.threading.Thread', side_effect=make_thread), \
+                patch('kana_rewriter.preview_window.PreviewWindow', return_value=window) as create:
+            _preview_window(Config(), connection, reader)
+        self.assertEqual(window.hide.call_count, 2)
+        self.assertEqual(window.show.call_count, 3)
+        window.close.assert_not_called()
+        errors = [call.args[0][1] for call in connection.send.call_args_list if call.args[0][0] == 'error']
+        self.assertEqual(errors, ['プレビューの描画に失敗しました: display changed'])
 
     def test_uia_validation_does_not_block_each_composition_update(self):
         from kana_rewriter.preview import _read_snapshots
@@ -106,6 +145,78 @@ class PreviewPipelineTests(unittest.TestCase):
         reader.read.assert_called_once()
         self.assertEqual(output['value'][1][1].target, 'ぷれびゅー')
         self.assertEqual(output['wake'].call_count, 2)
+
+    def test_notification_failure_clears_preview_and_reconnects(self):
+        from kana_rewriter.preview import _read_snapshots
+        from kana_rewriter.commit_state import Focus
+        import threading
+        focus = Focus((1, 2, 3), (10,), 4)
+        def edit(text, right):
+            return dict(kind=3, pid=3, hwnd=2, active=1, text=text, position_valid=1,
+                        left=10, right=right, top=10, bottom=30)
+        for failure in ('loss', 'drain'):
+            with self.subTest(failure=failure):
+                old, new = Mock(), Mock()
+                for probe in (old, new):
+                    probe.start.return_value = probe
+                    probe.close.return_value = True
+                    probe.dropped.return_value = 0
+                old.drain.side_effect = [[edit('さん', 20)], [edit('ふるい', 30)]]
+                if failure == 'loss':
+                    old.dropped.side_effect = [0, 1]
+                else:
+                    old.drain.side_effect = [[edit('さん', 20)], RuntimeError('drain failed')]
+                new.drain.return_value = [edit('さんぽ', 40)]
+                stop = Mock()
+                stop.wait.side_effect = [False, False, False, True]
+                snapshots = []
+                output = {'lock': threading.Lock(), 'wake': lambda: snapshots.append(output['value'][1])}
+                with patch('pathlib.Path.read_text', return_value='{"dll":"preview.dll"}'), \
+                        patch('kana_rewriter.preview.PreviewProbe', side_effect=[old, new]) as factory, \
+                        self.assertLogs('kana_rewriter.preview', level='WARNING'):
+                    _read_snapshots(Config(), output, stop, reader_factory=lambda: Mock(read=lambda: focus),
+                                    identity=lambda: focus.target)
+                self.assertEqual(factory.call_count, 2)
+                old.close.assert_called_once()
+                new.close.assert_called_once()
+                self.assertEqual([(s[1].target, s[2]) if s else None for s in snapshots],
+                                 [('さん', 20), None, ('さんぽ', 40)])
+                self.assertNotEqual(snapshots[0][5], snapshots[-1][5])
+
+    def test_attachment_failure_allows_monitoring_the_next_field(self):
+        from kana_rewriter.preview import _read_snapshots
+        from kana_rewriter.commit_state import Focus
+        import threading
+        rejected = Focus((1, 2, 3), (10,), 4)
+        available = Focus((5, 6, 7), (11,), 8)
+        focus = rejected
+
+        def wait_steps():
+            nonlocal focus
+            yield False
+            yield False
+            focus = available
+            yield False
+            yield True
+
+        failed, active = Mock(), Mock()
+        failed.start.side_effect = OSError('target thread not available')
+        active.start.return_value = active
+        active.dropped.return_value = 0
+        active.close.return_value = True
+        active.drain.return_value = [dict(kind=3, pid=7, hwnd=6, active=1, text='さんぽ',
+                                          position_valid=1, left=10, right=20, top=10, bottom=30)]
+        stop = Mock()
+        stop.wait.side_effect = wait_steps()
+        output = {'lock': threading.Lock()}
+        with patch('pathlib.Path.read_text', return_value='{"dll":"preview.dll"}'), \
+                patch('kana_rewriter.preview.time.monotonic', return_value=1), \
+                patch('kana_rewriter.preview.PreviewProbe', side_effect=[failed, active]) as factory:
+            _read_snapshots(Config(), output, stop, reader_factory=lambda: Mock(read=lambda: focus),
+                            identity=lambda: focus.target)
+        self.assertEqual([call.args[0] for call in factory.call_args_list], [4, 8])
+        self.assertEqual(output['value'][1][1].target, 'さんぽ')
+        active.close.assert_called_once()
 
     def test_context_change_revalidates_and_hides_ineligible_field(self):
         from kana_rewriter.preview import _read_snapshots

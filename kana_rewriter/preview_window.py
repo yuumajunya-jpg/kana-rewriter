@@ -286,12 +286,13 @@ class PreviewWindow:
             self.user.SetWindowTextW(self.hwnd, text)
             self.rect = W.RECT(0, 0, width, height)
         geometry = (x, y, width, height)
-        if geometry != self.geometry or not self.visible:
+        was_hidden = not self.visible
+        if geometry != self.geometry or was_hidden:
             if not self.user.SetWindowPos(self.hwnd, -1, *geometry, 0x50):
                 raise C.WinError(C.get_last_error())
             self.geometry = geometry
             self.visible = True
-        if changed:
+        if changed or was_hidden:
             self.user.InvalidateRect(self.hwnd, None, False)
 
     def close(self):

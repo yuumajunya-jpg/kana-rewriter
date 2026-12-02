@@ -76,7 +76,7 @@ class PreviewPreemptionTests(unittest.TestCase):
         order = []
         def convert(source, left, right, *, cancel):
             tokens.append(cancel)
-            if source == 'さん':
+            if len(tokens) == 1:
                 started.set()
                 if not cancel.wait(3):
                     raise AssertionError('Preview never received cancellation')
@@ -94,7 +94,8 @@ class PreviewPreemptionTests(unittest.TestCase):
             thread = threading.Thread(target=preview._run)
             thread.start()
             try:
-                child.send((1, TextRegion('', 'さん', '')))
+                region = TextRegion('', 'さんぽ', '')
+                child.send((1, region))
                 self.assertTrue(started.wait(3))
                 preview.pause()
                 commit = pool.submit(lambda: order.append('commit'))
@@ -102,9 +103,11 @@ class PreviewPreemptionTests(unittest.TestCase):
                 self.assertFalse(child.poll(.05))
                 self.assertEqual(order, ['cancelled', 'commit'])
                 preview.resume()
-                child.send((2, TextRegion('', 'さんぽ', '')))
                 self.assertTrue(child.poll(3))
-                self.assertEqual(child.recv(), (2, '散歩'))
+                self.assertEqual(child.recv(), ('refresh', 1))
+                child.send((1, region))
+                self.assertTrue(child.poll(3))
+                self.assertEqual(child.recv(), (1, '散歩'))
                 self.assertIsNot(tokens[0], tokens[1])
                 self.assertEqual(order, ['cancelled', 'commit', 'new-preview'])
             finally:
@@ -166,15 +169,21 @@ class PreviewPreemptionTests(unittest.TestCase):
         future.result.return_value = '散歩'
         preview.pool.submit.return_value = future
         preview._run()
-        preview.connection.send.assert_not_called()
+        preview.connection.send.assert_called_once_with(('refresh', 1))
 
-    def test_paused_request_is_not_submitted(self):
+    def test_paused_request_is_not_submitted_and_is_refreshed_after_resume(self):
         preview = preview_fixture(Mock(), Mock())
         preview.connection = Mock()
         preview.stop = Mock()
-        preview.stop.wait.side_effect = [False, True]
-        preview.connection.poll.side_effect = [True, False]
+        def wait_steps():
+            yield False
+            preview.resume()
+            yield False
+            yield True
+        preview.stop.wait.side_effect = wait_steps()
+        preview.connection.poll.side_effect = [True, False, False]
         preview.connection.recv.return_value = (1, TextRegion('', 'さんぽ', ''))
         preview.pause()
         preview._run()
         preview.pool.submit.assert_not_called()
+        preview.connection.send.assert_called_once_with(('refresh', 1))

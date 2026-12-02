@@ -80,6 +80,8 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
         raise ValueError('Invalid preview DLL manifest')
     dll = directory / name
     probe = focus = None
+    rejected_target = None
+    retry_at = 0
     stream = PreviewStream()
     composition_tick = None
     def publish(snapshot):
@@ -88,11 +90,30 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
             output['value'] = (time.monotonic(), snapshot)
         if changed and output.get('wake'):
             output['wake']()
+
+    def close_probe():
+        nonlocal probe
+        if probe is not None:
+            old_probe, probe = probe, None
+            if not old_probe.close():
+                raise RuntimeError('プレビューのTSF監視解除を確認できません')
+
+    def recover_probe():
+        nonlocal focus, composition_tick
+        publish(None)
+        stream.clear()
+        composition_tick = None
+        log.warning('プレビューのTSF通知を取得できません。監視を再接続します', exc_info=True)
+        close_probe()
+        focus = None
+
     try:
         while not stop.wait(0.016):
-            events = probe.drain() if probe else []
-            if probe and probe.dropped():
-                raise RuntimeError('プレビューのTSF通知が欠落しました')
+            try:
+                events = probe.drain() if probe is not None else []
+            except (OSError, RuntimeError):
+                recover_probe()
+                continue
             try:
                 target = identity()
             except Exception:
@@ -122,21 +143,36 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
             same_target = (current is not None and focus is not None
                            and current.target == focus.target and current.tid == focus.tid)
             if current != focus and not same_target:
-                if probe:
-                    if not probe.close():
-                        raise RuntimeError('プレビューのTSF監視解除を確認できません')
-                    probe = None
-                    events = []
-                focus = current
+                close_probe()
+                events = []
+                focus = None
                 stream.clear()
-                if current:
-                    probe = PreviewProbe(current.tid, str(dll)).start()
-                    events = probe.drain()
+                if current is not None:
+                    candidate = (current.target, current.tid)
+                    if candidate == rejected_target and time.monotonic() < retry_at:
+                        continue
+                    native = PreviewProbe(current.tid, str(dll))
+                    try:
+                        probe = native.start()
+                    except OSError:
+                        rejected_target, retry_at = candidate, time.monotonic() + 1
+                        log.debug('プレビューのTSF監視を開始できません', exc_info=True)
+                        continue
+                    rejected_target = None
+                    try:
+                        events = probe.drain()
+                    except (OSError, RuntimeError):
+                        recover_probe()
+                        continue
             focus = current
             snapshot = None
             if current and probe:
-                if probe.dropped():
-                    raise RuntimeError('プレビューのTSF通知が欠落しました')
+                try:
+                    if probe.dropped():
+                        raise RuntimeError('プレビューのTSF通知が欠落しました')
+                except (OSError, RuntimeError):
+                    recover_probe()
+                    continue
                 for event in events:
                     if event['pid'] == current.target[2] and event['hwnd'] == current.target[1]:
                         stream.observe(event)
@@ -151,9 +187,7 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
                     snapshot = None
             publish(snapshot)
     finally:
-        if probe:
-            if not probe.close():
-                raise RuntimeError('プレビューのTSF監視解除を確認できません')
+        close_probe()
 
 
 def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnostics=False):
@@ -186,7 +220,9 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
     reader_thread = threading.Thread(target=read, name='preview-tsf', daemon=True)
     display = PreviewDisplay()
     gate = display.gate
+    render_failed = False
     def poll():
+        nonlocal render_failed
         try:
             now = time.monotonic()
             with shared['lock']:
@@ -205,11 +241,24 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
                     stop.set()
                     window.close()
                     return
+                if generation == 'refresh':
+                    if result == gate.generation and display.completed < gate.generation:
+                        gate.requested = False
+                    continue
                 display.accept(generation, result)
             if snapshot and (display.result or display.reading):
-                window.show(display.result or '', snapshot[2], snapshot[3], display.reading)
+                try:
+                    window.show(display.result or '', snapshot[2], snapshot[3], display.reading)
+                except OSError as exc:
+                    window.hide()
+                    if not render_failed:
+                        connection.send(('error', f'プレビューの描画に失敗しました: {exc}'))
+                    render_failed = True
+                else:
+                    render_failed = False
             else:
                 window.hide()
+                render_failed = False
             if gate.ready(now):
                 connection.send((gate.generation, snapshot[1]))
                 gate.requested = True
@@ -296,15 +345,20 @@ class LivePreview:
     def _run(self):
         pending = None
         latest = None
+        retry_generation = -1
         while not self.stop.wait(0.01):
             try:
                 while self.connection.poll():
-                    message = self.connection.recv()
-                    if message[0] == 'error':
-                        logging.getLogger(__name__).error('プレビュー: %s', message[1])
+                    generation, region = self.connection.recv()
+                    if generation == 'error':
+                        logging.getLogger(__name__).error('プレビュー: %s', region)
                     else:
                         with self.request_lock:
-                            latest = None if self.paused.is_set() else (self.pause_revision, message)
+                            if self.paused.is_set():
+                                retry_generation = max(retry_generation, generation)
+                                latest = None
+                            else:
+                                latest = (self.pause_revision, generation, region)
                 if pending is not None and pending[1].done():
                     generation, future, cancel = pending
                     pending = None
@@ -323,15 +377,24 @@ class LivePreview:
                     # Pipe I/O must not block the main thread's pause request.
                     if publish:
                         self.connection.send((generation, result))
+                    else:
+                        retry_generation = max(retry_generation, generation)
+                refresh = -1
                 with self.request_lock:
-                    if latest and pending is None:
-                        revision, (generation, region) = latest
-                        latest = None
-                        if not self.paused.is_set() and revision == self.pause_revision:
+                    if not self.paused.is_set():
+                        if latest and latest[0] != self.pause_revision:
+                            retry_generation = max(retry_generation, latest[1])
+                            latest = None
+                        if latest and pending is None:
+                            _, generation, region = latest
+                            latest = None
                             cancel = threading.Event()
                             self.cancel = cancel
                             pending = (generation, self.pool.submit(
                                 self._convert, region, time.monotonic(), cancel), cancel)
+                        refresh, retry_generation = retry_generation, -1
+                if refresh >= 0:
+                    self.connection.send(('refresh', refresh))
             except (EOFError, BrokenPipeError, OSError, RuntimeError):
                 return
 
