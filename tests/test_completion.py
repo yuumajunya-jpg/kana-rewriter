@@ -12,6 +12,42 @@ from tests.test_auto_ime import FIELD
 
 
 class CompletionTests(unittest.TestCase):
+    def test_onnx_stream_starts_fresh_after_cancellation(self):
+        from types import SimpleNamespace
+        from kana_rewriter.completion import Rinna
+        from kana_rewriter.core import ConversionCancelled
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('Optional ONNX dependency')
+
+        model = Rinna.__new__(Rinna)
+        model.config = SimpleNamespace(n_head=2, n_layer=1, n_embd=8,
+                                       n_positions=1024, bos_token_id=1, eos_token_id=2)
+        model.tokenizer = Mock(all_special_ids=[1, 2])
+        model.tokenizer.encode.return_value = [5]
+        model.tokenizer.decode.side_effect = lambda ids, **kwargs: '朝' + 'に' * (len(ids)-2)
+        model.session = Mock()
+        model.session.run.side_effect = [
+            [np.array([[0, 0, 0, 1]]), 'past'],
+            [np.array([[0, 0, 0, 1]]), 'next'],
+            [np.array([[0, 0, 1, 0]]), 'done'],
+        ]
+        cancel = threading.Event()
+        stream = model.generate('朝', cancel)
+        self.assertEqual(next(stream), 'に')
+        self.assertEqual(next(stream), 'にに')
+        cancel.set()
+        with self.assertRaises(ConversionCancelled):
+            next(stream)
+        self.assertEqual(list(model.generate('朝', threading.Event())), [])
+        first, second, fresh = [c.args[1] for c in model.session.run.call_args_list]
+        self.assertEqual(first['positions'].tolist(), [[0, 1]])
+        self.assertEqual(second['positions'].tolist(), [[2]])
+        self.assertEqual(second['ids'].tolist(), [[3]])
+        self.assertEqual(second['past0'], 'past')
+        self.assertEqual(fresh['past0'].shape, (2, 1, 2, 0, 4))
+
     def test_cancelled_partial_prediction_is_not_reused(self):
         ready, release = threading.Event(), threading.Event()
         def partial_result():

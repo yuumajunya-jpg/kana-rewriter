@@ -369,7 +369,8 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
         from .completion import Predictions, Rinna
         window.choose = choose
         predictions = Predictions(config.completion_model_path, window.request_poll,
-                                  partial(Rinna, threads=config.inference_threads))
+                                  partial(Rinna, threads=config.inference_threads,
+                                          onnx_path=config.completion_onnx_path))
     connection.send(('ready', window.hwnd))
     reader_thread.start()
     try:

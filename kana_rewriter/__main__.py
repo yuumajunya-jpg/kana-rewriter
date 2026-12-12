@@ -51,6 +51,8 @@ def main():
     parser.add_argument("--preview", action=argparse.BooleanOptionalAction, default=None,
                         help="入力欄の近くの変換プレビューを切り替え")
     parser.add_argument("--completion-model-path", help="続き予測用のrinna GPT-2 xSmallのフォルダー")
+    parser.add_argument("--completion-onnx", help="続き予測用の実験版rinna xSmall ONNXファイル")
+    parser.add_argument("--context-chars", type=int, help="今回だけ使用する文脈の最大文字数")
     parser.add_argument("--left-context", default="", help="--textの左文脈")
     parser.add_argument("--right-context", default="", help="--textの右文脈")
     parser.add_argument("--debug", action="store_true", help="変換対象・文脈・モデル出力・編集方式を端末に表示")
@@ -94,6 +96,14 @@ def _run(args, benchmarking):
         overrides = {}
         if args.completion_model_path is not None:
             overrides["completion_model_path"] = args.completion_model_path
+        if args.completion_onnx:
+            from pathlib import Path
+            graph = Path(args.completion_onnx).resolve()
+            if not graph.is_file() or not (args.completion_model_path or config.completion_model_path):
+                raise ValueError("ONNXファイルと続き予測モデルのフォルダーが必要です")
+            overrides["completion_onnx_path"] = str(graph)
+        if args.context_chars is not None:
+            overrides["context_chars"] = args.context_chars
         if benchmarking:
             overrides["completion_model_path"] = ""
         if args.auto_replace_on_ime_commit is not None:

@@ -35,10 +35,13 @@ class Config:
     max_document_chars: int = 200000
     uia_readback_initial_delay_ms: int = 0
     inference_threads: int = 0
+    completion_onnx_path: str = ""
 
     def __post_init__(self):
         if type(self.inference_threads) is not int or not 0 <= self.inference_threads <= 256:
             raise ValueError("inference_threadsは0〜256の整数です")
+        if not isinstance(self.completion_onnx_path, str):
+            raise ValueError("completion_onnx_pathはONNXファイルのパスまたは空文字列です")
         if not isinstance(self.completion_model_path, str):
             raise ValueError("completion_model_pathはモデルのフォルダーまたは空文字列です")
         if type(self.preview_enabled) is not bool:
@@ -94,6 +97,8 @@ class Config:
             values["model_path"] = str(file.parent / model_path)
         if values.get('completion_model_path') and isinstance(values['completion_model_path'], str):
             values['completion_model_path'] = str(file.parent / values['completion_model_path'])
+        if values.get('completion_onnx_path') and isinstance(values['completion_onnx_path'], str):
+            values['completion_onnx_path'] = str(file.parent / values['completion_onnx_path'])
         if values.get('tsf_edit_path'):
             edit_path = Path(values['tsf_edit_path'])
             if not edit_path.is_absolute():

@@ -67,31 +67,54 @@ def quantize_cpu(model, torch):
 
 
 class Rinna:
-    def __init__(self, path, threads=0):
-        import torch
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-        torch.set_num_threads(threads or min(4, os.cpu_count() or 1))
-        self.torch = torch
+    def __init__(self, path, threads=0, onnx_path=''):
+        from transformers import AutoTokenizer
+        threads = threads or min(4, os.cpu_count() or 1)
         self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, use_fast=False)
         self.tokenizer.do_lower_case = True
+        self.session = None
+        if onnx_path:
+            import onnxruntime as ort
+            from transformers import AutoConfig
+            self.config = AutoConfig.from_pretrained(path, local_files_only=True)
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = threads
+            options.inter_op_num_threads = 1
+            self.session = ort.InferenceSession(onnx_path, options, providers=['CPUExecutionProvider'])
+            return
+
+        import torch
+        from transformers import AutoModelForCausalLM
+        torch.set_num_threads(threads)
+        self.torch = torch
         self.model = AutoModelForCausalLM.from_pretrained(
             path, local_files_only=True, use_safetensors=True).eval()
+        self.config = self.model.config
 
         try:
             self.model = quantize_cpu(self.model, torch)
         except (AttributeError, RuntimeError, ImportError, ValueError):
             logging.getLogger(__name__).warning('8ビット量子化を利用できないため通常精度で予測します')
 
-    def generate(self, prompt, cancel):
-        torch, tokenizer, config = self.torch, self.tokenizer, self.model.config
-        tokens = tokenizer.encode(prompt, add_special_tokens=False)
-        ids = [config.bos_token_id] + tokens[-(config.n_positions - 9):]
-        stop = set(tokenizer.all_special_ids) | {config.bos_token_id, config.eos_token_id}
+    def _onnx_tokens(self, ids, cancel):
+        import numpy as np
+        # Keep KV tensors local to this generator, including after cancellation.
+        cfg = self.config
+        shape = (2, 1, cfg.n_head, 0, cfg.n_embd // cfg.n_head)
+        cache = [np.empty(shape, dtype=np.float32)] * cfg.n_layer
+        start = 0
+        for _ in range(8):
+            check_cancelled(cancel)
+            feed = {f'past{i}': layer for i, layer in enumerate(cache)}
+            feed['ids'] = np.asarray([ids[start:]], dtype=np.int64)
+            feed['positions'] = np.arange(start, len(ids), dtype=np.int64)[None]
+            start = len(ids)
+            scores, *cache = self.session.run(None, feed)
+            check_cancelled(cancel)
+            yield int(scores[0].argmax())
 
-        def decode():
-            return tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
-
-        prefix = decode()
+    def _torch_tokens(self, ids, cancel):
+        torch = self.torch
         cache = None
         with torch.inference_mode():
             for _ in range(8):
@@ -101,14 +124,27 @@ class Rinna:
                                     use_cache=True, logits_to_keep=1)
                 check_cancelled(cancel)
                 cache = output.cache if hasattr(output, 'cache') else output.past_key_values
-                token = int(output.logits[0, -1].argmax())
-                if token in stop:
-                    break
-                ids.append(token)
-                decoded = decode()
-                if not decoded.startswith(prefix):
-                    break
-                yield decoded[len(prefix):]
+                yield int(output.logits[0, -1].argmax())
+
+    def generate(self, prompt, cancel):
+        tokenizer, config = self.tokenizer, self.config
+        tokens = tokenizer.encode(prompt, add_special_tokens=False)
+        ids = [config.bos_token_id] + tokens[-(config.n_positions - 9):]
+        stop = set(tokenizer.all_special_ids) | {config.bos_token_id, config.eos_token_id}
+
+        def decode():
+            return tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+
+        prefix = decode()
+        generate = self._onnx_tokens if self.session is not None else self._torch_tokens
+        for token in generate(ids, cancel):
+            if token in stop:
+                break
+            ids.append(token)
+            decoded = decode()
+            if not decoded.startswith(prefix):
+                break
+            yield decoded[len(prefix):]
 
 
 def blocks(prefixes):

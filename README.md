@@ -129,6 +129,20 @@ IME入力中の予測確定は、TSFで単一の未確定範囲を取得でき�
 `--config`を省略すると設定ファイルを自動読込せず、プログラムの既定値を使います。
 その場合の手動キーはCtrl+Alt+K / Ctrl+Alt+Jです。
 zenzの左右文脈はそれぞれ`context_chars`文字まで（既定64）、jinenは左文脈だけを使います。
+起動時に `--context-chars 16` を付けると、その回だけ文脈を16文字に制限できます。続き予測には左文脈と変換候補全体を渡します。変換候補の長さはこの設定で制限されません。
+
+### 続き予測のONNX版を試す
+
+実験用のCPU版です。上記のrinna Japanese GPT-2 xSmallのモデルとトークナイザーを使います。変換用の環境には `onnx`、`onnxruntime`、`safetensors`、`numpy` が必要です。実行時には続き予測の依存パッケージに加え、`onnxruntime` が必要です。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/export_rinna_onnx.py models/japanese-gpt2-xsmall
+.\.venv\Scripts\python.exe -m kana_rewriter --config config.toml --completion-model-path models/japanese-gpt2-xsmall --completion-onnx build/rinna_eval_int.onnx --context-chars 16
+```
+
+FP32版は `build/rinna_eval_fp.onnx` を指定します。モデルフォルダーは実際の保存先に合わせてください。ONNX版も予測の途中で入力が変わると、その予測のKVキャッシュを破棄します。処理時間や候補の内容はCPU、文脈長、モデルの精度によって変わります。
+
+### 推論の設定
 
 `inference_threads` で変換と続き予測の各モデルが使うCPUスレッド数を指定できます。既定の `0` は自動設定です。小型モデルで応答に時間がかかる場合は、`1` や `2` も試せます。変更後はアプリを再起動してください。
 
