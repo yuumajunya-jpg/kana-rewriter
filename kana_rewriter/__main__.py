@@ -52,6 +52,7 @@ def main():
                         help="入力欄の近くの変換プレビューを切り替え")
     parser.add_argument("--completion-model-path", help="続き予測用のrinna GPT-2 xSmallのフォルダー")
     parser.add_argument("--completion-onnx", help="続き予測用の実験版rinna xSmall ONNXファイル")
+    parser.add_argument("--zenz-onnx", help="今回だけかな漢字変換に使うzenz v3.2 xSmall ONNXファイル")
     parser.add_argument("--context-chars", type=int, help="今回だけ使用する文脈の最大文字数")
     parser.add_argument("--left-context", default="", help="--textの左文脈")
     parser.add_argument("--right-context", default="", help="--textの右文脈")
@@ -94,6 +95,8 @@ def _run(args, benchmarking):
     try:
         config = Config.load(args.config) if args.config else Config()
         overrides = {}
+        if args.zenz_onnx:
+            overrides.update(model_path=args.zenz_onnx, model_format='zenz_v3_2')
         if args.completion_model_path is not None:
             overrides["completion_model_path"] = args.completion_model_path
         if args.completion_onnx:
@@ -134,7 +137,7 @@ def _run(args, benchmarking):
         if benchmarking:
             print("AIなし試験: 一致する対象だけを固定結果へ置換します", flush=True)
         else:
-            print("GGUFモデルを読み込んでいます…", flush=True)
+            print("変換モデルを読み込んでいます…", flush=True)
             converter.load_model()
         return run_windows(converter, config, debug=args.debug, timings=args.timings,
                            preview=config.preview_enabled if args.preview is None else args.preview)

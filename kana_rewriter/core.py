@@ -155,7 +155,13 @@ class Converter:
         if self.llm is not None:
             return
         if not Path(self.config.model_path).is_file():
-            raise ValueError("GGUFモデルがありません。config.tomlのmodel_pathを指定してください")
+            raise ValueError("GGUFまたはONNXモデルがありません。model_pathを確認してください")
+        if Path(self.config.model_path).suffix.lower() == '.onnx':
+            if self.config.model_format != 'zenz_v3_2':
+                raise ValueError('変換用ONNXはzenz_v3_2専用です')
+            from .zenz_onnx import ZenzOnnx
+            self.llm = ZenzOnnx(self.config.model_path, self.config.inference_threads)
+            return
         try:
             from llama_cpp import Llama
         except ImportError as exc:
@@ -181,7 +187,8 @@ class Converter:
         if not source.strip() or len(source) > c.max_chars:
             raise ValueError("対象が空、または文字数上限を超えています")
         stopping = {}
-        if cancel is not None:
+        onnx = str(c.model_path).lower().endswith('.onnx')
+        if cancel is not None and not onnx:
             from llama_cpp import StoppingCriteriaList
             stopping["stopping_criteria"] = StoppingCriteriaList([
                 lambda _tokens, _logits: cancel.is_set()])
@@ -210,15 +217,19 @@ class Converter:
                 request["top_k"] = 1
             self.load_model()
             check_cancelled(cancel)
-            # Pass token IDs to avoid automatically inserting BOS/EOS.
-            # Special=True recognizes the protocol markers in the GGUF tokenizer.
-            tokens = self.llm.tokenize(prompt.encode("utf-8"), add_bos=False, special=True)
-            request["prompt"] = tokens
-            check_cancelled(cancel)
-            payload = self.llm.create_completion(**request, **stopping)
+            if onnx:
+                payload = self.llm.complete(prompt, c.max_tokens, cancel)
+            else:
+                # Pass token IDs to avoid automatically inserting BOS/EOS.
+                tokens = self.llm.tokenize(prompt.encode("utf-8"), add_bos=False, special=True)
+                request["prompt"] = tokens
+                check_cancelled(cancel)
+                payload = self.llm.create_completion(**request, **stopping)
             # A stopped completion may report finish_reason="stop" with partial text.
             check_cancelled(cancel)
             result = self._validate(payload, completion=True)
+            if c.model_format == 'zenz_v3_2' and '\uee08' in result:
+                raise ValueError("zenzの出力に制御マーカーが含まれています")
             if any(character.isspace() for character in result):
                 raise ValueError("変換専用モデルが空白・改行を出力したため中止しました")
             if c.model_format == "jinen_v2" and cancel is not None:

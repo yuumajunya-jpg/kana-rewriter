@@ -6,6 +6,51 @@ from kana_rewriter.text import TextRegion, split_at_caret, zenz_prompt, jinen_pr
 
 
 class ZenzTests(unittest.TestCase):
+    def test_onnx_rejects_control_output_and_passes_both_contexts(self):
+        client = Converter(Config(model_path='model.onnx', context_chars=2))
+        client.llm = Mock()
+        client.llm.complete.return_value = {
+            'choices': [{'text': '当機\uee08', 'finish_reason': 'stop'}]}
+        with self.assertRaises(ValueError):
+            client.convert('とうき', 'あいう', 'かきく')
+        client.llm.complete.assert_called_once_with(
+            zenz_prompt('とうき', 'いう', 'かき'), client.config.max_tokens, None)
+
+    def test_onnx_eos_limit_and_cancel_never_reuse_partial_output(self):
+        import threading
+        from kana_rewriter.core import ConversionCancelled
+        try:
+            import numpy as np
+            from kana_rewriter.zenz_onnx import ZenzOnnx
+        except ModuleNotFoundError as exc:
+            self.skipTest(str(exc))
+        model = ZenzOnnx.__new__(ZenzOnnx)
+        model.eos = 3
+        model.tokenizer = Mock()
+        model.tokenizer.encode.return_value.ids = [8, 9]
+        model.tokenizer.decode.return_value = '確認'
+        model.session = Mock()
+        cancel = threading.Event()
+
+        def run(_, feed):
+            if feed['positions'][0, 0] == 0:
+                self.assertEqual(feed['past0'].shape[3], 0)
+                return [np.eye(6)[[5]], *range(6)]
+            self.assertEqual(feed['ids'].tolist(), [[5]])
+            self.assertEqual(feed['positions'].tolist(), [[2]])
+            return [np.eye(6)[[3]], *range(6)]
+
+        model.session.run.side_effect = run
+        cancel.set()
+        with self.assertRaises(ConversionCancelled):
+            model.complete('test', 3, cancel)
+        model.session.run.assert_not_called()
+        cancel.clear()
+        with self.assertRaises(ValueError):
+            model.complete('test', 1, cancel)
+        self.assertEqual(model.complete('test', 2, cancel)['choices'][0]['text'], '確認')
+        model.tokenizer.decode.assert_called_once_with([5], skip_special_tokens=False)
+
     def test_split_target_left_and_right(self):
         line = "歯が痛いので、はいしゃに行く"
         caret = len("歯が痛いので、はいしゃ")
