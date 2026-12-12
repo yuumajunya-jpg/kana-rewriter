@@ -116,6 +116,47 @@ class ConversionCancellationTests(unittest.TestCase):
 
 
 class PreviewPreemptionTests(unittest.TestCase):
+    def test_stale_work_yields_but_next_candidate_can_finish_during_typing(self):
+        started, protected, release = threading.Event(), threading.Event(), threading.Event()
+        def convert(source, left, right, *, cancel):
+            if source == 'かくに':
+                started.set()
+                if not cancel.wait(2):
+                    raise AssertionError('Stale inference was not cancelled')
+                raise ConversionCancelled()
+            if source == 'かくにん':
+                protected.set()
+                release.wait(2)
+                return '確認'
+            return '確認中'
+
+        parent, child = multiprocessing.Pipe()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            preview = preview_fixture(SimpleNamespace(convert_selection=convert), pool)
+            preview.stale_after = 0
+            preview.connection = parent
+            thread = threading.Thread(target=preview._run)
+            thread.start()
+            try:
+                child.send((1, TextRegion('', 'かくに', '。')))
+                self.assertTrue(started.wait(2))
+                self.assertFalse(child.poll(.05))
+                child.send((2, TextRegion('', 'かくにん', '。')))
+                self.assertTrue(protected.wait(2))
+                child.send((3, TextRegion('', 'かくにんちゅう', '。')))
+                self.assertFalse(child.poll(.05))
+                release.set()
+                for expected in [(2, '確認'), (3, '確認中')]:
+                    self.assertTrue(child.poll(2))
+                    self.assertEqual(child.recv(), expected)
+            finally:
+                release.set()
+                preview.pause()
+                preview.stop.set()
+                thread.join(timeout=3)
+                parent.close()
+                child.close()
+
     def test_running_preview_yields_to_commit_and_resumes_with_fresh_token(self):
         started = threading.Event()
         tokens = []

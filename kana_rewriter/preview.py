@@ -385,6 +385,7 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
 
 
 class LivePreview:
+    stale_after = 0.080
     notify_ui = None
     caret_source = None
     choice_failed = False
@@ -462,6 +463,7 @@ class LivePreview:
 
     def _run(self):
         pending = None
+        protect_next = False
         latest = None
         retry_generation = -1
         last_caret = None
@@ -500,13 +502,20 @@ class LivePreview:
                             else:
                                 latest = (self.pause_revision, generation, region)
                     readable = self.connection.poll()
+                # A short intermediate result is useful during continuous typing.
+                # Preempt only slow, superseded work, never two jobs in a row.
+                if (pending is not None and latest and latest[1] > pending[0]
+                        and not protect_next and not pending[1].done()
+                        and not pending[2].is_set() and time.monotonic() - submitted >= self.stale_after):
+                    pending[2].set()
+                    protect_next = True
                 if pending is not None and pending[1].done():
                     generation, future, cancel = pending
                     pending = None
                     try:
                         result = future.result()
                     except ConversionCancelled:
-                        logging.getLogger(__name__).debug('プレビュー推論: 確定変換のため中断')
+                        logging.getLogger(__name__).debug('プレビュー推論を中断')
                         result = ''
                     except Exception:
                         logging.getLogger(__name__).warning('プレビュー推論に失敗しました', exc_info=True)
@@ -517,10 +526,11 @@ class LivePreview:
                             self.cancel = None
                     # Pipe I/O must not block the main thread's pause request.
                     if publish:
+                        protect_next = False
                         self.connection.send((generation, result))
                         if self.notify_ui:
                             self.notify_ui()
-                    else:
+                    elif not latest or latest[1] <= generation:
                         retry_generation = max(retry_generation, generation)
                 refresh = -1
                 failed_choice = False
@@ -536,7 +546,8 @@ class LivePreview:
                             cancel = threading.Event()
                             self.cancel = cancel
                             finished = threading.Event()
-                            future = self.pool.submit(self._convert, region, time.monotonic(), cancel)
+                            submitted = time.monotonic()
+                            future = self.pool.submit(self._convert, region, submitted, cancel)
                             future.add_done_callback(lambda _, done=finished: done.set())
                             pending = (generation, future, cancel)
                         refresh, retry_generation = retry_generation, -1
