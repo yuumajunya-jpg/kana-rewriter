@@ -37,14 +37,22 @@ class NotificationPump:
                         self.events.clear()
                     else:
                         self.events.extend(events)
+                    outstanding = self.completed < requested
                     self.completed = requested
-                    self.changed.notify_all()
+                    if events or self.loss or outstanding:
+                        self.changed.notify_all()
                 self.wake.wait(self.interval)
         except Exception as exc:
             with self.lock:
                 self.error = exc
                 self.events.clear()
                 self.changed.notify_all()
+
+    def wait_for_events(self, timeout):
+        """Wake the preview on publication, with a deadline for focus checks."""
+        with self.changed:
+            return bool(self.changed.wait_for(
+                lambda: self.events or self.loss or self.error or self.stop.is_set(), timeout))
 
     def drain(self):
         # Preserve drain's barrier semantics: include notices already published

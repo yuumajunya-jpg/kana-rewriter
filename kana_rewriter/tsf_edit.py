@@ -110,6 +110,10 @@ class NativeEditProbe:
         logger.debug('TSF編集DLL: path=%s / protocol=%s', path.resolve(), EDIT_PROTOCOL_VERSION)
         self.tid, self.started = tid, False
         self.lock = threading.RLock()
+        self.choice_ready = threading.Condition(self.lock)
+        self.choice_event = None
+        self.watch_chars = 0
+        self.caret_event = None
         self.last_candidate = None
         self.pump = None
 
@@ -118,6 +122,11 @@ class NativeEditProbe:
             if not self.dll.StartProbe(self.tid):
                 raise C.WinError(C.get_last_error())
             self.started = True
+            self.caret_event = None
+            self.subscription = time.monotonic_ns()
+            if self.watch_chars and not self.dll.WatchCaret(self.watch_chars):
+                self.close()
+                raise RuntimeError('カーソルの監視を開始できません')
         try:
             self.pump = NotificationPump(self._poll, self._dropped)
         except BaseException:
@@ -137,6 +146,16 @@ class NativeEditProbe:
             events, packet = [], EditPacket()
             while self.dll.PollProbe(C.byref(packet)):
                 event = {name: getattr(packet, name) for name, _ in EditPacket._fields_}
+                if event['kind'] == 10:
+                    self.caret_event = (time.monotonic(), event) if not event['hr'] else None
+                    continue
+                if event['kind'] != 8 or event['key'] not in (0x12, 0xa4, 0xa5):
+                    self.caret_event = None
+                if event['kind'] == 4 and event['active']:
+                    # Deliver explicit completion without waiting for UIA's Enter queue.
+                    self.choice_event = event
+                    self.choice_ready.notify_all()
+                    continue
                 events.append(event)
             return events
 
@@ -147,7 +166,33 @@ class NativeEditProbe:
         with self.lock:
             return self.dll.DroppedProbe()
 
-    def replace(self, candidate, expected, replacement, timeout_ms=1500):
+    def finish_composition(self, choice, ident):
+        with self.lock:
+            if not self.started or self.tid != choice.tid:
+                raise RuntimeError('予測の入力先が変わりました')
+            self.choice_event = None
+            finish = self.dll.FinishComposition
+            finish.argtypes = [C.c_uint64, C.c_uint64, C.c_wchar_p, W.DWORD, C.POINTER(EditResult)]
+            finish.restype = W.BOOL
+            result = EditResult()
+            if not finish(choice.target[1], choice.tick, choice.source, ident, C.byref(result)):
+                raise C.WinError(C.get_last_error())
+            if result.state != 3:
+                raise RestartRequired('予測確定の結果が不明です。再送せず停止します')
+            if result.hr:
+                raise RuntimeError(f'入力中の範囲を確定できませんでした (0x{result.hr:08x})')
+
+            self.choice_ready.wait_for(lambda: not self.started or (
+                self.choice_event is not None and self.choice_event['active'] == ident), timeout=0.75)
+            event = self.choice_event
+            if (not self.started or not event or event['active'] != ident
+                    or event['tid'] != choice.tid or event['pid'] != choice.target[2]
+                    or event['hwnd'] != choice.target[1] or event['text'] != choice.source
+                    or not event['commit_id'] or not event['revision'] or self.dll.DroppedProbe()):
+                raise RuntimeError('予測に対応するTSF確定範囲を確認できませんでした')
+            return event
+
+    def replace(self, candidate, expected, replacement, timeout_ms=1500, *, insert=False):
         if (not expected or "\0" in expected or "\0" in replacement or
                 len(expected.encode("utf-16-le")) // 2 >= 1024 or
                 len(replacement.encode("utf-16-le")) // 2 >= 1024):
@@ -158,8 +203,13 @@ class NativeEditProbe:
             if not self.started:
                 raise RuntimeError("TSF編集監視は停止しています")
             result = EditResult()
-            if not self.dll.ReplaceCommit(candidate["commit_id"], candidate["revision"], expected,
-                                          replacement, timeout_ms, C.byref(result)):
+            write = self.dll.ReplaceCommit
+            if insert:
+                write = self.dll.InsertAtCaret
+                write.argtypes = self.dll.ReplaceCommit.argtypes
+                write.restype = W.BOOL
+            if not write(candidate["commit_id"], candidate["revision"], expected,
+                         replacement, timeout_ms, C.byref(result)):
                 raise C.WinError(C.get_last_error())
             success = result.hr == 0 and result.state == 3
             failed = not success and result.state == 3
@@ -210,6 +260,7 @@ class NativeEditProbe:
             if not self.started:
                 return True
             self.started = False
+            self.choice_ready.notify_all()
             return bool(self.dll.StopProbe())
 
 
@@ -225,13 +276,54 @@ class PreparedEdit:
 
 
 class TsfCommitEditor:
-    def __init__(self, path=''):
+    def __init__(self, path='', watch_chars=0):
+        self.watch_chars = watch_chars
         self.path = Path(path) if path else edit_probe_path()
         self.probe = None
 
     def probe_factory(self, tid, ignored_edit_path=None):
-        self.probe = NativeEditProbe(tid, self.path)
-        return self.probe
+        probe = NativeEditProbe(tid, self.path)
+        if self.watch_chars and not hasattr(probe.dll, 'WatchCaret'):
+            raise RuntimeError('カーソル予測には scripts/build_tsf_edit_probe.ps1 で編集DLLを更新してください')
+        probe.watch_chars = self.watch_chars
+        self.probe = probe
+        return probe
+
+    def current_caret(self, target):
+        from .completion import Caret, left_context
+        probe = self.probe
+        if not probe or not probe.started or not target:
+            return None
+        sample = probe.caret_event
+        if not sample or time.monotonic() - sample[0] > 0.5:
+            return None
+        event = sample[1]
+        if (event['hwnd'] != target[1] or event['pid'] != target[2] or event['tid'] != probe.tid
+                or not left_context(event['text'], self.watch_chars).strip()):
+            return None
+        return Caret(target, probe.tid, probe.subscription, event['generation'], event['commit_id'],
+                     event['text'], C.c_int32(event['key']).value, C.c_int32(event['modifiers']).value)
+
+    def apply_choice(self, choice, ident, context_chars):
+        from .direct_win32 import window_identity
+        probe = self.probe
+        if not probe or window_identity() != choice.target:
+            raise RuntimeError('予測の入力先が変わりました')
+        if choice.caret is not None:
+            caret = self.current_caret(choice.target)
+            if not caret or caret.key != choice.caret.key or probe is not self.probe:
+                raise RuntimeError('カーソル位置または左文脈が変わりました')
+            event = dict(commit_id=caret.identity, revision=caret.generation)
+            reply = probe.replace(event, caret.left, choice.replacement, insert=True)
+            check_reply(reply)
+            return True
+        event = probe.finish_composition(choice, ident)
+        prepared = PreparedEdit(probe, event, choice.target)
+        captured = self.capture(prepared, context_chars, False)
+        if (captured.source != normalize_newlines(choice.source)
+                or captured.left_context != choice.left):
+            raise RuntimeError('予測時から本文・左文脈が変わりました')
+        return self.apply(prepared, captured, choice.replacement)
 
     def prepare(self, commit):
         probe = self.probe
@@ -276,6 +368,10 @@ def apply_commit(probe, event, captured, result, target=None):
     logger.debug('TSF直接編集: commit=%s revision=%s / hr=0x%08x mutated=%s state=%s / %.3fms',
                  event['commit_id'], event['revision'], reply['hr'], reply['mutated'],
                  reply['state'], (time.perf_counter() - started) * 1000)
+    return check_reply(reply)
+
+
+def check_reply(reply):
     if not reply['success']:
         reason = failure_reason(reply)
         logger.debug('TSF適用拒否の詳細: %s', reason)

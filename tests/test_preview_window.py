@@ -28,6 +28,11 @@ def edge_window_fixture(connection):
             if command == 'close':
                 window.close()
                 return
+            if command == 'hide':
+                window.hide()
+                connection.send((window.geometry, [], window.dpi,
+                                 window.user.IsWindowVisible(window.dpi_hwnd)))
+                return
             text, x, y, repeat = command
             window.moves.clear()
             for _ in range(repeat):
@@ -87,16 +92,66 @@ class PreviewWindowTests(unittest.TestCase):
                     self.assertTrue(parent.poll(3))
                     self.assertEqual(parent.recv()[1], [])
             # Near the bottom, a tall candidate moves above. A short successor
-            # that could fit below must remain above the same caret line.
+            # on the same caret line keeps that larger size and stays above.
             y = bottom - round(100 * dpi / 96)
             parent.send(('長い候補です。' * 60, right - 1, y, 1))
             self.assertTrue(parent.poll(3))
-            self.assertLess(parent.recv()[0][1], y)
+            tall = parent.recv()[0]
+            self.assertLess(tall[1], y)
             parent.send(('短い候補', right - 1, y, 30))
             self.assertTrue(parent.poll(3))
             rect, moves, _, _ = parent.recv()
-            self.assertLess(rect[1] + rect[3], y)
-            self.assertEqual(moves, [rect])
+            self.assertEqual(rect, tall)
+            self.assertEqual(moves, [])
+        finally:
+            try:
+                parent.send('close')
+            except (EOFError, OSError):
+                pass
+            parent.close()
+            process.join(3)
+            if process.is_alive():
+                process.terminate()
+                process.join(2)
+
+    def test_size_only_grows_on_one_caret_line_and_resets_when_hidden(self):
+        context = multiprocessing.get_context('spawn')
+        parent, child = context.Pipe()
+        process = context.Process(target=edge_window_fixture, args=(child,))
+        process.start()
+        child.close()
+        try:
+            self.assertTrue(parent.poll(8))
+            work_areas = parent.recv()
+            self.assertTrue(work_areas)
+            left, top, right, bottom = work_areas[0]
+            long_text = '同じ行では表示を縮めない' * 8
+            short_text = '短い'
+            parent.send((long_text, left, top, 1))
+            self.assertTrue(parent.poll(3))
+            long_rect, _, dpi, _ = parent.recv()
+            parent.send((short_text, left, top, 1))
+            self.assertTrue(parent.poll(3))
+            sticky_rect = parent.recv()[0]
+            self.assertEqual(sticky_rect, long_rect,
+                             'A shorter candidate shrank the card on the same caret line')
+            parent.send('hide')
+            self.assertTrue(parent.poll(3))
+            parent.recv()
+            parent.send((short_text, left, top, 1))
+            self.assertTrue(parent.poll(3))
+            short_rect = parent.recv()[0]
+            self.assertLess(short_rect[2], long_rect[2])
+            self.assertLess(short_rect[3], long_rect[3])
+            parent.send((long_text, left, top, 1))
+            self.assertTrue(parent.poll(3))
+            parent.recv()
+            y = min(top + round(40 * dpi / 96), bottom - 1)
+            parent.send((short_text, left, y, 1))
+            self.assertTrue(parent.poll(3))
+            moved_rect = parent.recv()[0]
+            self.assertEqual(moved_rect[2], short_rect[2])
+            self.assertEqual(moved_rect[3], short_rect[3])
         finally:
             try:
                 parent.send('close')

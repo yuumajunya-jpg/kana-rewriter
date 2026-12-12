@@ -32,7 +32,10 @@ struct Shared {
     ULONGLONG control_hwnd;
     Packet packets[capacity];
     volatile LONG edit_state; // 0 idle, 1 queued, 2 validating, 3 done, 4 canceled, 5 writing
-    ULONGLONG request_id, commit_id, revision, deadline;
+    ULONGLONG request_id;
+    union { ULONGLONG commit_id, expected_hwnd; };
+    union { ULONGLONG revision, observed_tick; };
+    ULONGLONG deadline;
     DWORD result, mutated;
     DWORD diagnostic;
     TextDiff text_diff;
@@ -40,12 +43,15 @@ struct Shared {
     DWORD inserted_count;
     DWORD original_units;
     DWORD original_start;
-    DWORD operation,context_chars,include_right;
+    DWORD operation;
+    union { DWORD context_chars, choice_id; };
+    DWORD include_right;
     CommitContext captured_context;
     wchar_t expected[text_limit], replacement[text_limit];
+    volatile LONG watch_chars;
 };
 enum Kind { Attached=1, Context=2, Editing=3, Candidate=4, EmptyEnd=5,
-            Error=6, Detached=7, Key=8, Unsupported=9 };
+            Error=6, Detached=7, Key=8, Unsupported=9, Caret=10 };
 // Low 16 bits: failed validation. High 16 bits: last range invalidation.
 enum Diagnostic : DWORD { NoReason=0, Stopped=1, MissingRange=2, ContextChanged=3,
     CommitChanged=4, RevisionChanged=5, FocusChanged=6, Expired=7,
@@ -95,6 +101,8 @@ public:
     DWORD last_key=0, last_modifiers=0;
     ULONGLONG key_tick=0;
     bool canceled=false;
+    std::wstring live_text;
+    DWORD completion_id=0;
     bool failed=false;
     TfClientId client=0;
     bool client_active=false;
@@ -360,7 +368,80 @@ public:
         std::copy(lt.begin(),lt.end(),output.left); std::copy(rt.begin(),rt.end(),output.right);
         return S_OK;
     }
+    // A caret suggestion owns an empty range, independent of the retained IME commit.
+    ComPtr<ITfRange> idle_range;
+    HWND idle_focus=nullptr;
+    ULONGLONG idle_id=0;
+    void clear_caret() { idle_range.Reset(); idle_focus=nullptr; }
+    bool read_caret(TfEditCookie cookie, ComPtr<ITfRange>& point, std::wstring& left) {
+        if (!shared->watch_chars || !previous.empty()) return false;
+        TF_SELECTION selection{}; ULONG count=0;
+        HRESULT hr=context->GetSelection(cookie,TF_DEFAULT_SELECTION,1,&selection,&count);
+        point.Attach(selection.range);
+        BOOL empty=FALSE;
+        if (FAILED(hr) || count!=1 || !point || selection.style.fInterimChar ||
+            FAILED(point->IsEmpty(cookie,&empty)) || !empty) return false;
+        ComPtr<ITfRange> prefix;
+        LONG moved=0;
+        const LONG units=std::min<LONG>(text_limit-1,shared->watch_chars*2);
+        if (FAILED(point->Clone(&prefix)) ||
+            FAILED(prefix->ShiftStart(cookie,-units,&moved,nullptr)) ||
+            !read_reference(cookie,prefix.Get(),left)) return false;
+        if (!left.empty() && left.front()>=0xdc00 && left.front()<=0xdfff) left.erase(0,1);
+        return !left.empty() && left.find(L'\0')==std::wstring::npos;
+    }
+    HRESULT sample_caret(TfEditCookie cookie) {
+        HWND focus=GetFocus();
+        if (stopping() || !focus || GetAncestor(focus,GA_ROOT)!=GetForegroundWindow()) return S_FALSE;
+        ComPtr<ITfContextComposition> service;
+        ComPtr<IEnumITfCompositionView> views;
+        ComPtr<ITfCompositionView> active;
+        if (FAILED(context.As(&service)) || FAILED(service->EnumCompositions(&views)) ||
+            views->Next(1,&active,nullptr)!=S_FALSE) return S_FALSE;
+        ComPtr<ITfRange> point;
+        std::wstring left;
+        if (!read_caret(cookie,point,left)) return S_FALSE;
+        ComPtr<ITfContextView> view;
+        RECT rect{}; BOOL clipped=TRUE;
+        if (FAILED(context->GetActiveView(&view)) || !view) return S_FALSE;
+        if (FAILED(view->GetTextExt(cookie,point.Get(),&rect,&clipped)) || rect.bottom<=rect.top) {
+            ComPtr<ITfRange> glyph;
+            LONG moved=0;
+            if (FAILED(point->Clone(&glyph)) || FAILED(glyph->ShiftStart(cookie,-1,&moved,nullptr)) ||
+                moved!=-1 || FAILED(view->GetTextExt(cookie,glyph.Get(),&rect,&clipped))) return S_FALSE;
+        }
+        if (clipped || rect.bottom<=rect.top || rect.right<rect.left || GetFocus()!=focus) return S_FALSE;
+        BOOL same=FALSE;
+        if (!idle_range || idle_focus!=focus ||
+            FAILED(point->IsEqualStart(cookie,idle_range.Get(),TF_ANCHOR_START,&same)) || !same) ++idle_id;
+        idle_range=point;
+        idle_focus=focus;
+        // Caret packets have no keyboard data. These fields carry signed screen coordinates.
+        emit(Caret,S_OK,left,0,0,rect.right,rect.bottom);
+        return S_OK;
+    }
+    void refresh_caret();
     HRESULT request_edit();
+    HRESULT finish_composition() {
+        Busy guard(busy);
+        HWND focus=GetFocus();
+        if (!focus || reinterpret_cast<ULONGLONG>(focus)!=shared->expected_hwnd ||
+            GetAncestor(focus,GA_ROOT)!=GetForegroundWindow() || previous.size()!=1 ||
+            previous.front().started>shared->observed_tick || live_text!=shared->expected || canceled)
+            return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+        ComPtr<ITfContextOwnerCompositionServices> services;
+        ComPtr<ITfCompositionView> view;
+        HRESULT hr=context.As(&services);
+        if (SUCCEEDED(hr)) hr=previous.front().identity.As(&view);
+        if (FAILED(hr)) return hr;
+        if (GetTickCount64()>shared->deadline ||
+            InterlockedCompareExchange(&shared->edit_state,5,1)!=1) return E_ABORT;
+        // End just this composition. Only its end notification can consume the choice.
+        completion_id=shared->choice_id;
+        hr=services->TerminateComposition(view.Get());
+        if (FAILED(hr)) completion_id=0;
+        return hr;
+    }
     struct Range {
         ComPtr<IUnknown> identity;
         ComPtr<ITfRange> range;
@@ -379,7 +460,7 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override { ULONG n=--refs; if (!n) delete this; return n; }
     void emit(DWORD kind, HRESULT hr=S_OK, const std::wstring& text=L"", DWORD active=0,
-              ULONGLONG composition_tick=0) {
+              ULONGLONG composition_tick=0, LONG x=0, LONG y=0) {
         if (!shared) return;
         LONG w=InterlockedCompareExchange(&shared->write,0,0);
         LONG r=InterlockedCompareExchange(&shared->read,0,0);
@@ -392,8 +473,19 @@ public:
         packet.key=(kind==Candidate && !fresh_key)?0:last_key;
         packet.modifiers=(kind==Key || (kind==Candidate && fresh_key))?last_modifiers:0;
         packet.active=active;
+        if (kind==Candidate && completion_id) {
+            packet.key=0;
+            // Candidate has no active compositions. Reuse this slot for the
+            // choice ID so existing protocol 102 observers still ignore key=0.
+            packet.active=completion_id;
+            completion_id=0;
+        }
         packet.composition_tick=composition_tick;
         packet.commit_id=commit_id; packet.revision=edit_revision;
+        if (kind==Caret) {
+            packet.key=static_cast<DWORD>(x); packet.modifiers=static_cast<DWORD>(y);
+            packet.commit_id=idle_id;
+        }
         if (text.size()>=text_limit) { packet.kind=Unsupported; packet.hr=ERROR_BUFFER_OVERFLOW; }
         else std::copy(text.begin(),text.end(),packet.text);
         shared->packets[static_cast<unsigned>(w)%capacity]=packet;
@@ -401,7 +493,9 @@ public:
     }
     bool stopping() const { return failed || !shared || shared->stop || !owner || WaitForSingleObject(owner,0)!=WAIT_TIMEOUT; }
     HRESULT clear_context() {
+        clear_caret();
         invalidate_edit(ContextInvalidation);
+        completion_id=0;
         previous.clear(); canceled=false; last_key=0; last_modifiers=0; key_tick=0; ++generation;
         HRESULT hr=S_OK;
         if (context_source && text_cookie!=TF_INVALID_COOKIE) hr=context_source->UnadviseSink(text_cookie);
@@ -447,7 +541,7 @@ public:
         window=CreateWindowExW(0,wc.lpszClassName,L"",0,0,0,0,0,HWND_MESSAGE,nullptr,module_handle,this);
         if (!window) return HRESULT_FROM_WIN32(GetLastError());
         shared->control_hwnd=reinterpret_cast<ULONGLONG>(window);
-        if (!SetTimer(window,1,250,nullptr)) { emit(Error,E_FAIL); return E_FAIL; }
+        if (!SetTimer(window,1,120,nullptr)) { emit(Error,E_FAIL); return E_FAIL; }
         InterlockedExchange(&shared->attached,1); emit(Attached); refresh_focus(); return S_OK;
     }
     void detach() {
@@ -493,8 +587,11 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnKeyTraceDown(WPARAM key,LPARAM) override {
         if (stopping()) return S_OK;
+        // Holding Alt to select a suggestion does not move the caret.
+        if (key!=VK_MENU && key!=VK_LMENU && key!=VK_RMENU) clear_caret();
         // Any key, including a new composition, invalidates the retained commit.
         invalidate_edit(KeyInvalidation);
+        completion_id=0;
         last_key=static_cast<DWORD>(key);
         last_modifiers=modifier_state();
         key_tick=GetTickCount64();
@@ -505,10 +602,12 @@ public:
     HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* edited,TfEditCookie cookie,ITfEditRecord* record) override {
         if (stopping() || edited!=context.Get()) return S_OK;
         if (applying) return S_OK;
+        clear_caret();
         DWORD previous_invalidation=last_invalidation;
         if (!unchanged_commit(cookie,record)) invalidate_edit(last_invalidation);
         else last_invalidation=previous_invalidation;
         ++busy;
+        live_text.clear();
         try { read_edit(edited,cookie); } catch (...) { previous.clear(); emit(Error,E_FAIL); }
         --busy; return S_OK;
     }
@@ -533,6 +632,18 @@ public:
         }
         if (hr!=S_FALSE) { emit(Error,hr); previous.clear(); return; }
         if (previous.empty() && !current.empty()) { canceled=false; last_key=0; last_modifiers=0; key_tick=0; }
+        if (current.size()==1) {
+            wchar_t text[text_limit]{}; ULONG length=0;
+            if (SUCCEEDED(current.front().range->GetText(cookie,0,text,text_limit,&length))
+                    && length<text_limit) live_text.assign(text,length);
+        }
+        // TerminateComposition may issue intermediate property/selection edits
+        // before retiring the original view. Preserve the choice only for that
+        // same live view and text. A new key or context also clears it.
+        if (completion_id && !current.empty() &&
+            (current.size()!=1 || previous.size()!=1 ||
+             current.front().identity.Get()!=previous.front().identity.Get() ||
+             live_text!=shared->expected)) completion_id=0;
         emit(Editing,S_OK,L"",static_cast<DWORD>(current.size()));
         for (auto& old:previous) {
             bool exists=std::any_of(current.begin(),current.end(),[&](const Range& now){return now.identity.Get()==old.identity.Get();});
@@ -578,6 +689,7 @@ public:
             ++commit_id;
             emit(Candidate,S_OK,std::wstring(buffer,count),0,old.started);
         }
+        if (current.empty()) completion_id=0;
         previous=std::move(current);
     }
 };
@@ -589,15 +701,19 @@ class ReplaceSession final : public ITfEditSession {
     ComPtr<ITfRange> range;
     ULONGLONG request, commit, revision;
     HWND focus;
-    bool read_only;
+    bool read_only, sampling, inserting;
     DWORD context_chars; bool include_right;
     std::wstring expected, replacement;
 public:
-    explicit ReplaceSession(Observer* value):owner(value),context(value->context),range(value->committed),
+    explicit ReplaceSession(Observer* value,bool sample=false):owner(value),context(value->context),range(value->committed),
         request(value->shared->request_id),commit(value->shared->commit_id),revision(value->shared->revision),
         focus(value->committed_focus),read_only(value->shared->operation==2),
+        sampling(sample),inserting(!sample && value->shared->operation==4),
         context_chars(value->shared->context_chars),include_right(value->shared->include_right!=0),
-        expected(value->shared->expected),replacement(value->shared->replacement) { owner->AddRef(); }
+        expected(sample?L"":value->shared->expected),replacement(sample?L"":value->shared->replacement) {
+        if (inserting) { range=value->idle_range; focus=value->idle_focus; }
+        owner->AddRef();
+    }
     ~ReplaceSession() { owner->Release(); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override {
         if (!out) return E_POINTER;
@@ -622,8 +738,13 @@ public:
         if (owner->stopping()) return reject(Stopped);
         if (!range) return reject(MissingRange);
         if (context.Get()!=owner->context.Get()) return reject(ContextChanged);
-        if (commit!=owner->commit_id) return reject(CommitChanged);
-        if (revision!=owner->edit_revision) return reject(RevisionChanged);
+        if (inserting) {
+            if (commit!=owner->idle_id || !owner->idle_range || revision!=owner->generation)
+                return reject(RevisionChanged);
+        } else {
+            if (commit!=owner->commit_id) return reject(CommitChanged);
+            if (revision!=owner->edit_revision) return reject(RevisionChanged);
+        }
         if (GetFocus()!=focus) return reject(FocusChanged);
         if (GetTickCount64()>owner->shared->deadline) return reject(Expired);
         if (focus && GetAncestor(focus,GA_ROOT)!=GetForegroundWindow())
@@ -637,12 +758,22 @@ public:
         hr=compositions->Next(1,&active,nullptr);
         if (hr!=S_FALSE) return reject(ActiveComposition,FAILED(hr)?hr:E_PENDING);
         wchar_t buffer[text_limit]{}; ULONG count=0;
-        hr=range->GetText(cookie,0,buffer,text_limit,&count);
-        if (FAILED(hr)) return hr;
-        if (std::wstring(buffer,count)!=expected) return reject(TextMismatch);
-        if (!owner->references_equal(cookie)) return reject(ReferenceContextInvalidation);
+        if (inserting) {
+            ComPtr<ITfRange> point;
+            std::wstring left;
+            BOOL same=FALSE;
+            if (!owner->read_caret(cookie,point,left) || left!=expected ||
+                FAILED(point->IsEqualStart(cookie,range.Get(),TF_ANCHOR_START,&same)) || !same)
+                return reject(SelectionInvalidation);
+            range=point;
+        } else {
+            hr=range->GetText(cookie,0,buffer,text_limit,&count);
+            if (FAILED(hr)) return hr;
+            if (std::wstring(buffer,count)!=expected) return reject(TextMismatch);
+            if (!owner->references_equal(cookie)) return reject(ReferenceContextInvalidation);
+        }
         if (read_only) return owner->capture_context(cookie,context_chars,include_right);
-        if (owner->bounded_anchors) {
+        if (!inserting && owner->bounded_anchors) {
             hr=range->SetGravity(cookie,owner->write_start_gravity,owner->write_end_gravity);
             if (FAILED(hr)) return hr;
         }
@@ -678,12 +809,17 @@ public:
         return at_start && at_end?S_OK:E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override {
+        if (sampling) {
+            if (context.Get()!=owner->context.Get()) return E_ABORT;
+            try { return owner->sample_caret(cookie); } catch (...) { return E_FAIL; }
+        }
         auto* shared=owner->shared;
         if (shared->request_id!=request || InterlockedCompareExchange(&shared->edit_state,2,1)!=1) return E_ABORT;
         HRESULT hr=E_FAIL;
         owner->applying=true;
         try { hr=replace(cookie); } catch (...) { hr=E_FAIL; }
         owner->applying=false;
+        if (!read_only) owner->clear_caret();
         if (!read_only || FAILED(hr)) owner->invalidate_edit(CompletedInvalidation); // never replay a write
         shared->result=static_cast<DWORD>(hr);
         MemoryBarrier(); InterlockedExchange(&shared->edit_state,3);
@@ -692,10 +828,25 @@ public:
     }
 };
 
+void Observer::refresh_caret() {
+    if (busy || stopping() || !context || !shared->watch_chars || !previous.empty() ||
+        shared->edit_state==1 || shared->edit_state==2 || shared->edit_state==5) return;
+    Busy guard(busy);
+    ComPtr<ReplaceSession> session; session.Attach(new ReplaceSession(this,true));
+    HRESULT result=E_FAIL;
+    HRESULT hr=context->RequestEditSession(client,session.Get(),TF_ES_SYNC|TF_ES_READ,&result);
+    if (hr!=S_OK || result!=S_OK) {
+        clear_caret();
+        emit(Caret,S_FALSE);
+    }
+}
+
 HRESULT Observer::request_edit() {
     if (InterlockedCompareExchange(&shared->edit_state,1,1)!=1) return E_ABORT;
     HRESULT hr=E_UNEXPECTED, session_hr=E_FAIL;
-    if (!busy && !stopping() && context) {
+    if (!busy && !stopping() && context && shared->operation==3) {
+        hr=finish_composition();
+    } else if (!busy && !stopping() && context) {
         ComPtr<ReplaceSession> session; session.Attach(new ReplaceSession(this));
         hr=context->RequestEditSession(client,session.Get(),TF_ES_ASYNCDONTCARE|(shared->operation==2?TF_ES_READ:TF_ES_READWRITE),&session_hr);
         if (SUCCEEDED(hr) && SUCCEEDED(session_hr)) return hr;
@@ -718,6 +869,10 @@ LRESULT CALLBACK control_window(HWND hwnd,UINT message,WPARAM wparam,LPARAM lpar
             state->shared->result=E_FAIL;
             MemoryBarrier(); InterlockedExchange(&state->shared->edit_state,3); SetEvent(state->edit_done);
         }
+        return 0;
+    }
+    if (message==WM_TIMER && state && !state->stopping()) {
+        try { state->refresh_caret(); } catch (...) { state->clear_caret(); }
         return 0;
     }
     if ((message==WM_TIMER || message==WM_APP+1) && state && !state->busy && state->stopping()) {
@@ -843,6 +998,19 @@ BOOL submit_commit(ULONGLONG commit,ULONGLONG revision,
     host_poisoned=true;
     *result={static_cast<DWORD>(HRESULT_FROM_WIN32(ERROR_TIMEOUT)),previous==5?1u:host_shared->mutated,static_cast<DWORD>(previous)};
     return TRUE;
+}
+extern "C" __declspec(dllexport) BOOL WINAPI WatchCaret(DWORD characters) {
+    if (!host_shared || characters>context_character_limit) return FALSE;
+    InterlockedExchange(&host_shared->watch_chars,static_cast<LONG>(characters));
+    return TRUE;
+}
+extern "C" __declspec(dllexport) BOOL WINAPI InsertAtCaret(ULONGLONG id,ULONGLONG generation,
+        const wchar_t* left,const wchar_t* replacement,DWORD timeout,EditResult* result) {
+    return submit_commit(id,generation,left,replacement,timeout,result,4);
+}
+extern "C" __declspec(dllexport) BOOL WINAPI FinishComposition(ULONGLONG hwnd,ULONGLONG observed,
+        const wchar_t* expected,DWORD choice,EditResult* result) {
+    return submit_commit(hwnd,observed,expected,L"",1000,result,3,choice);
 }
 extern "C" __declspec(dllexport) BOOL WINAPI ReplaceCommit(ULONGLONG commit,ULONGLONG revision,
         const wchar_t* expected,const wchar_t* replacement,DWORD timeout,EditResult* result) {

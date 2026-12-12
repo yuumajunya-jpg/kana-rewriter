@@ -1,4 +1,4 @@
-"""Read-only live preview. UIA and the non-activating window live in a child."""
+"""Live preview. UIA and the non-activating window live in a child."""
 import multiprocessing
 import threading
 import time
@@ -65,6 +65,9 @@ class PreviewProbe(NativeProbe):
     packet_type = PreviewPacket
     protocol_version = 5
 
+    def wait_for_events(self, timeout):
+        return self.pump.wait_for_events(timeout)
+
 
 def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, identity=None):
     import logging
@@ -79,7 +82,7 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
     if Path(name).name != name or not name.endswith('.dll'):
         raise ValueError('Invalid preview DLL manifest')
     dll = directory / name
-    probe = focus = None
+    probe = focus = snapshot = None
     rejected_target = None
     retry_at = 0
     stream = PreviewStream()
@@ -108,9 +111,9 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
         focus = None
 
     try:
-        while not stop.wait(0.016):
+        while not stop.wait(0 if probe is not None else 0.016):
             try:
-                events = probe.drain() if probe is not None else []
+                events = probe.drain() if probe is not None and probe.wait_for_events(0.016) else []
             except (OSError, RuntimeError):
                 recover_probe()
                 continue
@@ -118,6 +121,10 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
                 target = identity()
             except Exception:
                 target = None
+            if (focus is None and rejected_target and target == rejected_target[0]
+                    and time.monotonic() < retry_at):
+                publish(None)
+                continue
             context_changed = any(e['kind'] in (2, 7) for e in events)
             active_ticks = [e.get('composition_tick', 0) for e in events
                             if e['kind'] == 3 and e.get('active', 0) > 0]
@@ -130,7 +137,7 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
                 if focus is None or target != focus.target or context_changed:
                     stream.clear()
                     composition_tick = None
-                publish(None)
+                    publish(None)
                 started = time.monotonic()
                 try:
                     current = reader.read() if target is not None else None
@@ -164,8 +171,6 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
                     except (OSError, RuntimeError):
                         recover_probe()
                         continue
-            focus = current
-            snapshot = None
             if current and probe:
                 try:
                     if probe.dropped():
@@ -178,13 +183,21 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
                         stream.observe(event)
                         if event['kind'] == 3 and event.get('active', 0) > 0:
                             composition_tick = event.get('composition_tick', 0)
-                snapshot = stream.snapshot(current, config)
-            if current:
+                if events or current != focus:
+                    snapshot = stream.snapshot(current, config)
+            else:
+                snapshot = None
+            focus = current
+            if current and snapshot is not None and events:
                 try:
-                    if current.target != identity():
-                        snapshot = None
+                    still_current = current.target == identity()
                 except Exception:
+                    still_current = False
+                if not still_current:
+                    stream.clear()
                     snapshot = None
+                    close_probe()
+                    focus = None
             publish(snapshot)
     finally:
         close_probe()
@@ -221,8 +234,50 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
     display = PreviewDisplay()
     gate = display.gate
     render_failed = False
+    predictions = None
+    shown = None
+    accepted = None
+    idle = None
+    idle_received = 0
+    idle_accepted = None
+
+    def choose(count):
+        nonlocal shown, accepted, idle_accepted
+        if not shown:
+            return
+        snapshot, base, parts, left = shown
+        with shared['lock']:
+            timestamp, current = shared['value']
+        from .completion import Caret, Choice
+        if isinstance(snapshot, Caret):
+            if (current or idle != snapshot or time.monotonic() - idle_received > 0.5
+                    or window.user.GetForegroundWindow() != snapshot.target[0]):
+                return
+            selected = Choice(snapshot.target, snapshot.tid, 0, '', left,
+                              ''.join(parts[:count]), caret=snapshot)
+            idle_accepted = snapshot.key
+            shown = None
+            predictions.update(None)
+            window.hide()
+            connection.send(('choice', selected))
+            return
+        # Layout or property-only notifications can update the position and tick
+        # between painting and WM_HOTKEY. The session and full text must match.
+        if (not current or current[0] != snapshot[0] or not current[6]
+                or time.monotonic() - timestamp > 0.5
+                or window.user.GetForegroundWindow() != snapshot[4]):
+            return
+        target, tid, _ = snapshot[5]
+        selected = Choice(target, tid, current[6], snapshot[1].reading_text, left,
+                          base + ''.join(parts[:count]))
+        shown = None
+        accepted = gate.generation
+        predictions.update(None)
+        window.hide()
+        connection.send(('choice', selected))
+
     def poll():
-        nonlocal render_failed
+        nonlocal render_failed, shown, idle, idle_received, idle_accepted, accepted
         try:
             now = time.monotonic()
             with shared['lock']:
@@ -241,14 +296,49 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
                     stop.set()
                     window.close()
                     return
+                if generation == 'caret':
+                    idle, idle_received = result, now
+                    if idle is None or idle.key != idle_accepted:
+                        idle_accepted = None
+                    continue
+                if generation == 'choice_failed':
+                    accepted = idle_accepted = None
+                    continue
                 if generation == 'refresh':
                     if result == gate.generation and display.completed < gate.generation:
                         gate.requested = False
                     continue
-                display.accept(generation, result)
-            if snapshot and (display.result or display.reading):
+                display.accept(generation, result, now)
+            parts = ()
+            shown = None
+            if predictions:
+                from .completion import left_context
+                if (not snapshot and idle and idle.key != idle_accepted
+                        and now - idle_received < 0.5 and now - timestamp < 0.5
+                        and window.user.GetForegroundWindow() == idle.target[0]):
+                    left = left_context(idle.left, config.context_chars)
+                    parts = predictions.update(idle.key, left)
+                elif (snapshot and snapshot[6] and accepted != gate.generation
+                        and gate.accepts(display.completed)
+                        and snapshot[1].render(snapshot[1].target) == display.reading):
+                    region = snapshot[1]
+                    before = region.left.removesuffix(region.display_prefix)
+                    left = left_context(before, config.context_chars)
+                    parts = predictions.update(gate.generation, left + display.result)
+                else:
+                    predictions.update(None)
+                tid = (snapshot[5][1] if snapshot else idle.tid) if parts else None
+                window.bind_choices(tid, len(parts))
+            if parts or (snapshot and accepted != gate.generation and (display.result or display.reading)):
                 try:
-                    window.show(display.result or '', snapshot[2], snapshot[3], display.reading)
+                    if not snapshot:
+                        window.show('', idle.x, idle.y, '', parts)
+                        shown = (idle, '', parts, left)
+                    elif parts:
+                        window.show(display.result, snapshot[2], snapshot[3], display.reading, parts)
+                        shown = (snapshot, display.result, parts, left)
+                    else:
+                        window.show(display.result or '', snapshot[2], snapshot[3], display.reading)
                 except OSError as exc:
                     window.hide()
                     if not render_failed:
@@ -274,6 +364,10 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
                 window.close()
     window = PreviewWindow(poll)
     shared['wake'] = window.request_poll
+    if getattr(config, 'completion_model_path', ''):
+        from .completion import Predictions
+        window.choose = choose
+        predictions = Predictions(config.completion_model_path, window.request_poll)
     connection.send(('ready', window.hwnd))
     reader_thread.start()
     try:
@@ -282,11 +376,17 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
         pass
     finally:
         stop.set()
+        if predictions:
+            predictions.close()
         reader_thread.join(timeout=3)
         connection.close()
 
 
 class LivePreview:
+    notify_ui = None
+    caret_source = None
+    choice_failed = False
+
     def __init__(self, config, converter, pool):
         self.converter, self.pool = converter, pool
         self.stop = threading.Event()
@@ -294,6 +394,8 @@ class LivePreview:
         self.request_lock = threading.Lock()
         self.cancel = None
         self.pause_revision = 0
+        self.choice = None
+        self.wake = None
         context = multiprocessing.get_context('spawn')
         self.connection, child = context.Pipe()
         self.process = context.Process(target=_preview_window, args=(config, child), daemon=True,
@@ -306,6 +408,11 @@ class LivePreview:
             kind, detail = self.connection.recv()
             if kind != 'ready':
                 raise RuntimeError('プレビューUI起動失敗: ' + str(detail))
+            if config.completion_model_path:
+                from ctypes import wintypes as W
+                post = C.WinDLL('user32').PostMessageW
+                post.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+                self.notify_ui = lambda: post(detail, 0x8001, 0, 0)
             self.thread = threading.Thread(target=self._run, name='preview-inference', daemon=True)
             self.thread.start()
         except BaseException:
@@ -317,16 +424,25 @@ class LivePreview:
             self.connection.close()
             raise
 
+    def take_choice(self):
+        with self.request_lock:
+            choice, self.choice = self.choice, None
+            return choice
+
     def pause(self):
         # Serialize admission with pause: no preview may slip in ahead of a commit.
         with self.request_lock:
             self.paused.set()
+            if self.choice is not None:
+                self.choice_failed = True
+            self.choice = None
             self.pause_revision += 1
             if self.cancel is not None:
                 self.cancel.set()
 
-    def resume(self):
+    def resume(self, *, choice_failed=False):
         with self.request_lock:
+            self.choice_failed |= choice_failed
             self.paused.clear()
 
     def _convert(self, region, queued_at, cancel):
@@ -346,11 +462,33 @@ class LivePreview:
         pending = None
         latest = None
         retry_generation = -1
-        while not self.stop.wait(0.01):
+        last_caret = None
+        sent_at = 0
+        while not self.stop.is_set():
             try:
-                while self.connection.poll():
+                # Wait for the next request or the running inference, without
+                # adding a polling interval on either side of every conversion.
+                if pending is not None:
+                    finished.wait(0.01)
+                readable = self.connection.poll(0 if pending else 0.01)
+                if self.caret_source:
+                    caret = None if self.paused.is_set() else self.caret_source()
+                    now = time.monotonic()
+                    if caret != last_caret or (caret and now - sent_at > 0.2):
+                        self.connection.send(('caret', caret))
+                        last_caret, sent_at = caret, now
+                        self.notify_ui()
+                while readable:
                     generation, region = self.connection.recv()
-                    if generation == 'error':
+                    if generation == 'choice':
+                        with self.request_lock:
+                            if not self.paused.is_set():
+                                self.choice = region
+                            else:
+                                self.choice_failed = True
+                        if self.wake:
+                            self.wake()
+                    elif generation == 'error':
                         logging.getLogger(__name__).error('プレビュー: %s', region)
                     else:
                         with self.request_lock:
@@ -359,6 +497,7 @@ class LivePreview:
                                 latest = None
                             else:
                                 latest = (self.pause_revision, generation, region)
+                    readable = self.connection.poll()
                 if pending is not None and pending[1].done():
                     generation, future, cancel = pending
                     pending = None
@@ -377,11 +516,15 @@ class LivePreview:
                     # Pipe I/O must not block the main thread's pause request.
                     if publish:
                         self.connection.send((generation, result))
+                        if self.notify_ui:
+                            self.notify_ui()
                     else:
                         retry_generation = max(retry_generation, generation)
                 refresh = -1
+                failed_choice = False
                 with self.request_lock:
                     if not self.paused.is_set():
+                        failed_choice, self.choice_failed = self.choice_failed, False
                         if latest and latest[0] != self.pause_revision:
                             retry_generation = max(retry_generation, latest[1])
                             latest = None
@@ -390,11 +533,19 @@ class LivePreview:
                             latest = None
                             cancel = threading.Event()
                             self.cancel = cancel
-                            pending = (generation, self.pool.submit(
-                                self._convert, region, time.monotonic(), cancel), cancel)
+                            finished = threading.Event()
+                            future = self.pool.submit(self._convert, region, time.monotonic(), cancel)
+                            future.add_done_callback(lambda _, done=finished: done.set())
+                            pending = (generation, future, cancel)
                         refresh, retry_generation = retry_generation, -1
+                if failed_choice:
+                    self.connection.send(('choice_failed', None))
+                    if self.notify_ui:
+                        self.notify_ui()
                 if refresh >= 0:
                     self.connection.send(('refresh', refresh))
+                    if self.notify_ui:
+                        self.notify_ui()
             except (EOFError, BrokenPipeError, OSError, RuntimeError):
                 return
 

@@ -7,6 +7,23 @@ from kana_rewriter.notifications import NotificationPump
 
 
 class NotificationTests(unittest.TestCase):
+    def test_preview_wait_does_not_force_empty_polls_or_consume_events(self):
+        ready = threading.Event()
+        def poll():
+            ready.wait(2)
+            return ['input']
+        pump = NotificationPump(poll, lambda: 0, interval=30)
+        try:
+            self.assertFalse(pump.wait_for_events(.01))
+            self.assertEqual(pump.requested, 0)
+            ready.set()
+            self.assertTrue(pump.wait_for_events(2))
+            self.assertEqual(pump.drain(), ['input', 'input'])
+            self.assertFalse(pump.wait_for_events(.01))
+        finally:
+            ready.set()
+            pump.close()
+
     def wait_for(self, predicate):
         deadline = time.monotonic() + 2
         while not predicate() and time.monotonic() < deadline:

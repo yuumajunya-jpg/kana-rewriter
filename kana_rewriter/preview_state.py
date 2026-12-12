@@ -46,6 +46,8 @@ class PreviewStream:
         self.live = self.before = self.after = ''
         self.position = None
         self.active = False
+        self.tick = 0
+        self.single = False
         self.epoch += 1
 
     def observe(self, event):
@@ -54,6 +56,8 @@ class PreviewStream:
             self.clear()
         elif kind == 3 and event['active'] > 0:
             self.active = True
+            self.tick = event.get('tick', 0)
+            self.single = event['active'] == 1
             self.live = event['text']
             self.before, self.after = event.get('before', ''), event.get('after', '')
             position = preview_position(event)
@@ -74,7 +78,10 @@ class PreviewStream:
         # RuntimeIds can change within one TSF composition. Context/end notices
         # advance epoch; real window/thread changes clear the stream in reader.
         session = (focus.target, focus.tid, self.epoch)
-        return ((session, target), target, *self.position, focus.target[0], session)
+        snapshot = ((session, target), target, *self.position, focus.target[0], session)
+        if getattr(config, 'completion_model_path', ''):
+            return (*snapshot, self.tick if self.single else 0)
+        return snapshot
 
 
 class PreviewDisplay:
@@ -108,7 +115,10 @@ class PreviewDisplay:
             if len(self.requests) > 128:
                 self.requests.pop(next(iter(self.requests)))
 
-    def accept(self, generation, result):
+    def accept(self, generation, result, now=None):
+        if not result and now is not None and self.gate.accepts(generation):
+            self.gate.retry(now)
+            return
         request = self.requests.get(generation)
         if request and request[0] == self.session and generation > self.completed and result:
             target = request[1]
@@ -133,15 +143,24 @@ class PreviewGate:
         self.changed = 0
         self.generation = 0
         self.requested = False
+        self.retry_at = None
 
     def observe(self, key, now):
         if key != self.key:
             self.key, self.changed = key, now
             self.generation += 1
             self.requested = False
+            self.retry_at = None
+
+    def retry(self, now):
+        # One retry per unchanged input. A new reading always takes priority.
+        if self.retry_at is None:
+            self.retry_at = now + 0.08
+            self.requested = False
 
     def ready(self, now):
-        return self.key is not None and not self.requested
+        return (self.key is not None and not self.requested
+                and (self.retry_at is None or now >= self.retry_at))
 
     def accepts(self, generation):
         return self.key is not None and generation == self.generation

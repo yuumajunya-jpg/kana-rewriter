@@ -4,6 +4,8 @@ model_format = "zenz_v3_2" # 左右文脈対応。completion APIへ
 context_chars = 64 # 文脈の最大文字数
 conversion_delimiters = "。" # Kで左へ走査するときの区切り。各文字を区切りとして扱う
 stop_at_kanji = true # Kの走査を漢字・カタカナで止める
+# 続き予測を使う場合はコメントを外す（READMEの追加セットアップを参照）
+# completion_model_path = "models/japanese-gpt2-xsmall"
 preview_enabled = true # 入力欄付近の変換プレビュー（--no-previewで一時無効化）
 trailing_punctuation = "。、？！?!,.，．" # カーソル直前で飛ばして保持する記号。区切りとは別設定
 hotkey_line = "Ctrl+Enter" # カーソル左の区切りまで変換

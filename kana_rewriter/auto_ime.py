@@ -112,6 +112,13 @@ class AutoImeMonitor:
             raise RuntimeError(f"TSF自動変換監視を開始できません: {self.error}") from self.error
         return self
 
+    def caret_target(self):
+        with self.state.lock:
+            if (self.state.closed or self.state.busy or self.state.pending is not None
+                    or self.state.focus_failed_since is not None or self.state.focus is None):
+                return None
+            return self.state.focus.target
+
     def take(self):
         return self.state.take(tick_count())
 
@@ -141,6 +148,7 @@ class AutoImeMonitor:
             self.ready.set()
             field = rejected = None
             retry_at = 0
+            retry_delay = 250
             attached_at = 0
             attached = False
             last_drain_at = time.perf_counter()
@@ -170,11 +178,27 @@ class AutoImeMonitor:
                         attached_at, attached = now, False
                         logger.debug("TSF自動変換: 監視開始 pid=%s tid=%s", field.target[2], field.tid)
                     except Exception as exc:
-                        rejected, retry_at = field, now + 5000
+                        if field != rejected:
+                            retry_delay = 250
+                        rejected, retry_at = field, now + retry_delay
+                        retry_delay = min(retry_delay * 2, 5000)
                         logger.debug("TSF自動変換: この入力先の監視を開始できません: %s", exc)
                 if probe is not None:
                     drain_started = time.perf_counter()
-                    events = probe.drain()
+                    try:
+                        events = probe.drain()
+                        dropped = probe.dropped()
+                    except (OSError, RuntimeError):
+                        self.state.resync(self.reader.now())
+                        self.wake()
+                        old_probe, probe = probe, None
+                        if not old_probe.close():
+                            raise RuntimeError("TSF通知エラー後に古い監視の解除を確認できませんでした")
+                        logger.warning("TSF通知を取得できません。監視を再接続します", exc_info=True)
+                        native = self.probe_factory(0, self.config.tsf_edit_path or None)
+                        self.stopping.wait(retry_delay / 1000)
+                        retry_delay = min(retry_delay * 2, 5000)
+                        continue
                     drained_at = time.perf_counter()
                     drain_interval = drained_at - last_drain_at
                     last_drain_at = drained_at
@@ -184,7 +208,6 @@ class AutoImeMonitor:
                             logger.debug("TSF自動変換: %s pid=%s tid=%s key=%s mods=%s hr=0x%08x chars=%s generation=%s",
                                          KINDS.get(event["kind"]), event["pid"], event["tid"], event["key"],
                                          event["modifiers"], event["hr"], len(event["text"]), event['generation'])
-                    dropped = probe.dropped()
                     if dropped:
                         # Do not consume any part of a batch with missing history.
                         # A fresh wrapper also leaves previously prepared edits
@@ -204,6 +227,9 @@ class AutoImeMonitor:
                             dropped, len(events), dict(counts), max(ticks)-min(ticks) if ticks else 0,
                             focus_seconds*1000, (drained_at-drain_started)*1000, drain_interval*1000)
                         continue
+                    if attached:
+                        retry_delay = 250
+                        rejected = None
                     self.state.observe(events, now)
                     if events:
                         self.wake()

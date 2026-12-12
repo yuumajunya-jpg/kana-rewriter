@@ -1,0 +1,344 @@
+import sys
+import threading
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from kana_rewriter.completion import Caret, Choice, Predictions, blocks, left_context
+from kana_rewriter.core import Config
+from kana_rewriter.preview import _preview_window, PreviewTarget
+from kana_rewriter.preview_window import PreviewWindow, inline_lines
+from tests.test_auto_ime import FIELD
+
+
+class CompletionTests(unittest.TestCase):
+    def test_load_and_inference_errors_recover_without_new_input(self):
+        ready = threading.Event()
+        model = Mock()
+        model.generate.side_effect = [RuntimeError('temporary'), ['散歩']]
+        factory = Mock(side_effect=[OSError('loading'), model])
+        with self.assertLogs('kana_rewriter.completion', level='WARNING'):
+            worker = Predictions('', ready.set, factory)
+            try:
+                worker.update(1, '朝の')
+                self.assertTrue(ready.wait(3))
+                self.assertEqual(worker.update(1), ('散歩',))
+                self.assertEqual(model.generate.call_count, 2)
+            finally:
+                worker.close()
+
+    def test_caret_rejects_empty_stale_or_unrelated_samples(self):
+        from kana_rewriter.tsf_edit import TsfCommitEditor
+        editor = TsfCommitEditor('fixture', watch_chars=3)
+        probe = editor.probe = Mock(started=True, tid=4, subscription=12)
+        event = dict(hwnd=2, pid=3, tid=4, generation=1, commit_id=2, key=0xfffffff6,
+                     modifiers=120, text='朝の散歩')
+        probe.caret_event = (time.monotonic(), event)
+        caret = editor.current_caret(FIELD.target)
+        self.assertEqual((caret.x, caret.y), (-10, 120))
+        self.assertIsNone(editor.current_caret((1, 9, 3)))
+        probe.caret_event = (time.monotonic() - 2, event)
+        self.assertIsNone(editor.current_caret(FIELD.target))
+        probe.caret_event = (time.monotonic(), dict(event, text='abc   '))
+        self.assertIsNone(editor.current_caret(FIELD.target))
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows TSF')
+    def test_caret_only_inserts_suffix_and_never_replays_after_move(self):
+        from kana_rewriter.tsf_edit import TsfCommitEditor
+        editor = TsfCommitEditor('fixture', watch_chars=2)
+        probe = editor.probe = Mock(started=True, tid=4, subscription=12)
+        event = dict(hwnd=2, pid=3, tid=4, generation=1, commit_id=2, key=20,
+                     modifiers=120, text='朝の散歩')
+        probe.caret_event = (time.monotonic(), event)
+        caret = editor.current_caret(FIELD.target)
+        probe.replace.return_value = dict(success=True)
+        choice = Choice(FIELD.target, 4, 0, '', '散歩', 'に行く', caret)
+        with patch('kana_rewriter.direct_win32.window_identity', return_value=FIELD.target):
+            self.assertTrue(editor.apply_choice(choice, 1, 2))
+            probe.caret_event = (time.monotonic(), dict(event, commit_id=3))
+            with self.assertRaises(RuntimeError):
+                editor.apply_choice(choice, 2, 2)
+        probe.finish_composition.assert_not_called()
+        probe.replace.assert_called_once_with(dict(commit_id=2, revision=1), '朝の散歩', 'に行く', insert=True)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows preview')
+    def test_idle_prediction_bypasses_conversion_and_yields_to_composition(self):
+        window, connection = Mock(), Mock()
+        window.user.GetForegroundWindow.return_value = 1
+        caret = Caret(FIELD.target, 4, 10, 1, 7, '朝の散歩', 100, 200)
+        shared = {}
+
+        def reader(config, output, stop):
+            shared['output'] = output
+            output['value'] = (time.monotonic(), None)
+
+        def run():
+            poll = create.call_args.args[0]
+            connection.poll.side_effect = [True, False]
+            connection.recv.return_value = ('caret', caret)
+            worker.return_value.update.return_value = ('に', '行く', '。')
+            poll()
+            worker.return_value.update.assert_called_once_with(caret.key, '散歩')
+            window.show.assert_called_once_with('', 100, 200, '', ('に', '行く', '。'))
+            window.choose(2)
+            self.assertEqual(connection.send.call_args_list[-1].args[0],
+                             ('choice', Choice(FIELD.target, 4, 0, '', '散歩', 'に行く', caret)))
+            self.assertFalse(any(isinstance(c.args[0][0], int) for c in connection.send.call_args_list))
+            connection.poll.side_effect = None
+            connection.poll.return_value = False
+            worker.return_value.update.return_value = ()
+            live = PreviewTarget('朝の散歩', 'あ', '', reading_text='あ')
+            shared['output']['value'] = (time.monotonic(), ('new', live, 1, 2, 1, (FIELD.target, 4, 1), 90))
+            poll()
+            window.show.assert_called_with('', 1, 2, 'あ')
+            self.assertEqual(connection.send.call_args.args[0][1], live)
+
+        window.run.side_effect = run
+        with patch.dict(sys.modules, {'comtypes': Mock()}), \
+                patch('kana_rewriter.preview.threading.Thread', side_effect=lambda target, **kw: Mock(start=target)), \
+                patch('kana_rewriter.completion.Predictions') as worker, \
+                patch('kana_rewriter.preview_window.PreviewWindow', return_value=window) as create:
+            _preview_window(Config(completion_model_path='model', context_chars=2), connection, reader)
+
+    def test_tokens_and_termination(self):
+        self.assertEqual(list(blocks(['山', '山へ', '山へ行く', '山へ行く。', '山へ行く。次'])),
+                         ['山', 'へ', '行く', '。'])
+        self.assertEqual(list(blocks(['�', '朝', '朝 ', '朝 早く', '朝 早く\n'])), ['朝', ' 早く'])
+        self.assertEqual(list(blocks(['先', '先' * 13])), ['先'])
+        self.assertEqual(left_context('前\r\n今日', 3), '\n今日')
+        self.assertEqual(left_context('前', 0), '')
+
+    def test_newest_prompt_replaces_waiting_prompt_and_suppresses_old_output(self):
+        started, release, ready = threading.Event(), threading.Event(), threading.Event()
+        calls = []
+
+        class Model:
+            def generate(self, prompt, cancel):
+                calls.append(prompt)
+                if prompt == 'first':
+                    started.set()
+                    release.wait(2)
+                yield prompt
+
+        worker = Predictions('', ready.set, lambda _: Model())
+        try:
+            worker.update(1, 'first')
+            self.assertTrue(started.wait(2))
+            worker.update(2, 'second')
+            worker.update(3, 'third')
+            release.set()
+            self.assertTrue(ready.wait(2))
+            self.assertEqual(worker.update(3), ('third',))
+            self.assertEqual(calls, ['first', 'third'])
+            self.assertEqual(worker.update(None), ())
+        finally:
+            release.set()
+            worker.close()
+
+    def test_inline_lines_mark_blocks_seams_and_labels_across_wraps(self):
+        lines, width = inline_lines('散歩', ('に', '行き', 'ます'), 4, len)
+        self.assertEqual(width, 4)
+        self.assertEqual(lines, [
+            ([(0, '散歩', 2, None, False), (2, 'に', 1, 0, True),
+              (3, '行', 1, 1, True)], [(3, 'J')]),
+            ([(0, 'き', 1, 1, False), (1, 'ます', 2, 2, True)],
+             [(1, 'K'), (3, 'L')]),
+        ])
+
+    def test_inline_lines_label_only_first_four_blocks(self):
+        lines, _ = inline_lines('', tuple('あいうえお'), 20, len)
+        labels = [label for _, group in lines for label in group]
+        self.assertEqual(labels, [(1, 'J'), (2, 'K'), (3, 'L'), (4, ';')])
+
+    def test_candidate_published_before_generation_finishes(self):
+        started, release, ready = threading.Event(), threading.Event(), threading.Event()
+
+        class Model:
+            def generate(self, prompt, cancel):
+                yield '行き'
+                started.set()
+                release.wait(2)
+                yield '行きます'
+
+        wake = Mock(side_effect=ready.set)
+        worker = Predictions('', wake, lambda _: Model())
+        try:
+            worker.update(1, '散歩に')
+            self.assertTrue(started.wait(2))
+            self.assertEqual(worker.update(1), ('行き',))
+            wake.assert_called_once()
+            ready.clear()
+            release.set()
+            self.assertTrue(ready.wait(2))
+            self.assertEqual(worker.update(1), ('行き', 'ます'))
+            self.assertEqual(wake.call_count, 2)
+        finally:
+            release.set()
+            worker.close()
+
+    def test_retry_extends_visible_prefix_without_replaying_it(self):
+        ready = threading.Event()
+        def failed():
+            yield '行き'
+            yield '行きます'
+            raise RuntimeError('temporary')
+        model = Mock()
+        model.generate.side_effect = [failed(), ['行き', '行きます', '行きます。']]
+        frames = []
+        def wake():
+            frames.append(worker.update(1))
+            if frames[-1][-1] == '。':
+                ready.set()
+        with self.assertLogs('kana_rewriter.completion', level='WARNING'):
+            worker = Predictions('', wake, lambda _: model)
+            try:
+                worker.update(1, '散歩に')
+                self.assertTrue(ready.wait(2))
+                self.assertEqual(frames, [('行き',), ('行き', 'ます'), ('行き', 'ます', '。')])
+            finally:
+                worker.close()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows TSF')
+    def test_choice_requires_exact_range_and_context(self):
+        from kana_rewriter.tsf_edit import TsfCommitEditor
+        editor = TsfCommitEditor('fixture')
+        editor.probe = Mock()
+        editor.probe.capture_context.return_value = ('朝の', '')
+        editor.probe.finish_composition.return_value = dict(text='さんぽ', commit_id=3, revision=2)
+        editor.probe.replace.return_value = dict(success=True, hr=0, mutated=True, state=3)
+        choice = Choice(FIELD.target, FIELD.tid, 90, 'さんぽ', '朝の', '散歩に行く')
+        with patch('kana_rewriter.direct_win32.window_identity', return_value=FIELD.target):
+            self.assertTrue(editor.apply_choice(choice, 3, 64))
+            editor.probe.capture_context.return_value = ('夜の', '')
+            with self.assertRaises(RuntimeError):
+                editor.apply_choice(choice, 4, 64)
+            editor.probe.replace.assert_called_once_with(
+                editor.probe.finish_composition.return_value, 'さんぽ', '散歩に行く')
+
+    def test_hotkeys_only_while_visible_and_layout_specific_semicolon(self):
+        window = PreviewWindow.__new__(PreviewWindow)
+        window.user, window.hwnd, window.choose = Mock(), 1, Mock()
+        window.user.VkKeyScanExW.return_value = 0xbb
+        window.bound, window.bindings, window.visible = None, {}, True
+        for size in range(1, 6):
+            window.bind_choices(4, size)
+        window.user.UnregisterHotKey.assert_not_called()
+        self.assertEqual([c.args[-1] for c in window.user.RegisterHotKey.call_args_list],
+                         [13, 74, 75, 76, 0xbb])
+        for key in range(5):
+            window._message(1, 0x312, key, 0)
+            window.choose.assert_called_with(key or None)
+        window.hide()
+        self.assertEqual(window.user.UnregisterHotKey.call_count, 5)
+        self.assertFalse(window.bindings)
+
+    def test_hotkey_conflict_warns_once(self):
+        window = PreviewWindow.__new__(PreviewWindow)
+        window.user, window.hwnd = Mock(), 1
+        window.user.RegisterHotKey.side_effect = lambda hwnd, i, mod, vk: bool(i)
+        window.bindings, window.bound, window.warned_keys = {}, None, set()
+        with self.assertLogs('kana_rewriter.preview_window', level='WARNING') as logs:
+            window.bind_choices(4, 1)
+            window.bind_choices(4, 2)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('Alt+Enter', logs.output[0])
+        self.assertNotIn(0, window.bindings)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows preview')
+    def test_explicit_choice_applies_without_another_conversion_or_auto_enter(self):
+        import ctypes
+        from kana_rewriter import winapi as win
+        from kana_rewriter.__main__ import run_windows
+
+        def messages(pointer, *args):
+            msg = ctypes.cast(pointer, ctypes.POINTER(win.W.MSG)).contents
+            msg.message, msg.wParam = 0x0312, 3
+            return 1
+
+        selected = Choice(FIELD.target, FIELD.tid, 90, 'さんぽ', '朝の', '散歩に行き')
+        with patch.object(win.user, 'RegisterHotKey', return_value=1), \
+                patch.object(win.user, 'UnregisterHotKey'), \
+                patch.object(win.user, 'PeekMessageW') as peek, \
+                patch.object(win, 'MessageWaiter'), patch('builtins.print'), \
+                patch('kana_rewriter.direct.Desktop'), \
+                patch('kana_rewriter.auto_ime.AutoImeMonitor') as monitor, \
+                patch('kana_rewriter.tsf_edit.TsfCommitEditor') as editor, \
+                patch('kana_rewriter.preview.LivePreview') as preview:
+            first = True
+
+            def poll(*args):
+                nonlocal first
+                if first:
+                    first = False
+                    return 0
+                return messages(*args)
+
+            peek.side_effect = poll
+            preview.return_value.take_choice.return_value = selected
+            converter = Mock()
+            config = Config(completion_model_path='model', hotkey_quit='Ctrl+Alt+Q')
+            self.assertEqual(run_windows(converter, config, preview=True), 0)
+            editor.return_value.apply_choice.assert_called_once_with(selected, 1, 64)
+            monitor.return_value.take.assert_not_called()
+            converter.convert_selection.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows preview')
+    def test_only_current_display_can_be_accepted(self):
+        window, connection = Mock(), Mock()
+        window.user.GetForegroundWindow.return_value = 1
+        connection.poll.return_value = False
+        shared = {}
+
+        def reader(config, output, stop):
+            shared['output'] = output
+            target = PreviewTarget('今朝の', 'さんぽ', '後', reading_text='さんぽ')
+            output['value'] = (time.monotonic(), ('key', target, 10, 20, 1, (FIELD.target, 4, 1), 90))
+
+        def run():
+            poll = create.call_args.args[0]
+            poll()
+            generation = connection.send.call_args.args[0][0]
+            connection.poll.side_effect = [True, False]
+            connection.recv.return_value = (generation, '散歩')
+            worker.return_value.update.return_value = ('に', '行き', 'ます', '。')
+            poll()
+            worker.return_value.update.assert_called_with(generation, '朝の散歩')
+            window.choose(2)
+            connection.send.assert_called_with(('choice', Choice(FIELD.target, 4, 90, 'さんぽ',
+                                                                '朝の', '散歩に行き')))
+            connection.poll.side_effect = None
+            worker.return_value.update.return_value = ()
+            window.show.reset_mock()
+            poll()
+            worker.return_value.update.assert_called_with(None)
+            window.show.assert_not_called()
+            connection.poll.side_effect = [True, False]
+            connection.recv.return_value = ('choice_failed', None)
+            poll()
+            worker.return_value.update.assert_called_with(generation, '朝の散歩')
+            window.show.assert_called_once_with('散歩', 10, 20, 'さんぽ')
+            connection.poll.side_effect = None
+            _, snapshot = shared['output']['value']
+            shared['output']['value'] = (time.monotonic(), ('new', *snapshot[1:]))
+            poll()
+            generation = connection.send.call_args.args[0][0]
+            connection.poll.side_effect = [True, False]
+            connection.recv.return_value = (generation, '散歩')
+            worker.return_value.update.return_value = ('に', '行き', 'ます', '。')
+            poll()
+            connection.poll.side_effect = None
+            shared['output']['value'] = (time.monotonic(), None)
+            connection.send.reset_mock()
+            window.choose(1)
+            connection.send.assert_not_called()
+            shared['output']['value'] = (time.monotonic(), ('new', *snapshot[1:]))
+            window.choose(None)
+            self.assertEqual(connection.send.call_args.args[0][1].replacement, '散歩に行きます。')
+
+        window.run.side_effect = run
+        with patch.dict(sys.modules, {'comtypes': Mock()}), \
+                patch('kana_rewriter.preview.threading.Thread', side_effect=lambda target, **kw: Mock(start=target)), \
+                patch('kana_rewriter.completion.Predictions') as worker, \
+                patch('kana_rewriter.preview_window.PreviewWindow', return_value=window) as create:
+            worker.return_value.update.return_value = ()
+            _preview_window(Config(completion_model_path='model', context_chars=2), connection, reader)

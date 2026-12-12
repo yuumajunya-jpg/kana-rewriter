@@ -10,6 +10,7 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
+completion = ["torch>=2.6,<3", "transformers>=5.27,<6", "sentencepiece>=0.2,<1"]
 local = ["llama-cpp-python>=0.3,<0.4"]
 desktop = ["comtypes>=1.4,<2; sys_platform == 'win32'"]
 

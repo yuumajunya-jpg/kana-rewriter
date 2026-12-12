@@ -9,12 +9,29 @@ from kana_rewriter.text import TextRegion
 
 
 class PreviewTests(unittest.TestCase):
+    def test_failed_request_retries_once_without_delaying_new_text(self):
+        display = PreviewDisplay()
+        display.observe(('a', 'a', 10, 20, 1, 'session'), 0)
+        gate = display.gate
+        gate.requested = True
+        display.accept(gate.generation, '', 1)
+        self.assertFalse(gate.ready(1.01))
+        self.assertTrue(gate.ready(1.1))
+        gate.requested = True
+        display.accept(gate.generation, '', 1.2)
+        self.assertFalse(gate.ready(2))
+        display.observe(('b', 'b', 10, 20, 1, 'session'), 2)
+        self.assertTrue(gate.ready(2))
+        display.accept(gate.generation, '', 2)
+        display.observe(('c', 'c', 10, 20, 1, 'session'), 2.01)
+        self.assertTrue(gate.ready(2.01))
+
     def test_inference_error_is_reported_and_next_candidate_still_runs(self):
         import threading
         from kana_rewriter.preview import LivePreview
         preview = LivePreview.__new__(LivePreview)
         preview.stop = Mock()
-        preview.stop.wait.side_effect = [False, False, False, False, True]
+        preview.stop.is_set.side_effect = [False, False, False, False, True]
         preview.paused = threading.Event()
         preview.request_lock = threading.Lock()
         preview.cancel = None

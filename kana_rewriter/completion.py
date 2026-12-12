@@ -1,0 +1,210 @@
+"""Local, cancellable next-token prediction. No editor or Windows dependencies."""
+from dataclasses import dataclass
+import logging
+import os
+import threading
+import time
+
+from .core import check_cancelled, ConversionCancelled
+
+
+@dataclass(frozen=True)
+class Caret:
+    target: tuple
+    tid: int
+    subscription: int
+    generation: int
+    identity: int
+    left: str
+    x: int
+    y: int
+
+    @property
+    def key(self):
+        # Scrolling moves the popup without triggering a new prediction.
+        return self.target, self.tid, self.subscription, self.generation, self.identity, self.left
+
+
+@dataclass(frozen=True)
+class Choice:
+    target: tuple
+    tid: int
+    tick: int
+    source: str
+    left: str
+    replacement: str
+    caret: Caret | None = None
+
+
+def left_context(text, limit):
+    return text.replace('\r\n', '\n').replace('\r', '\n')[-limit:] if limit else ''
+
+
+def quantize_cpu(model, torch):
+    """Use packed int8 linear layers for GPT-2's transposed Conv1D weights."""
+    from transformers.pytorch_utils import Conv1D
+    if torch.backends.quantized.engine == 'none':
+        return model
+    # Build replacements separately to leave the original usable on unsupported CPUs.
+    layers = []
+    for parent in model.modules():
+        for name, layer in parent.named_children():
+            if isinstance(layer, Conv1D):
+                linear = torch.nn.Linear(*layer.weight.shape, device='meta')
+                linear.weight = torch.nn.Parameter(layer.weight.T.contiguous())
+                linear.bias = layer.bias
+            elif isinstance(layer, torch.nn.Linear):
+                linear = layer
+            else:
+                continue
+            layers.append((parent, name, linear))
+    packed = torch.ao.quantization.quantize_dynamic(
+        torch.nn.ModuleList([layer for _, _, layer in layers]), {torch.nn.Linear},
+        dtype=torch.qint8, inplace=True)
+    for (parent, name, _), layer in zip(layers, packed):
+        setattr(parent, name, layer)
+    return model
+
+
+class Rinna:
+    def __init__(self, path):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        torch.set_num_threads(min(4, os.cpu_count() or 1))
+        self.torch = torch
+        self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, use_fast=False)
+        self.tokenizer.do_lower_case = True
+        self.model = AutoModelForCausalLM.from_pretrained(
+            path, local_files_only=True, use_safetensors=True).eval()
+
+        try:
+            self.model = quantize_cpu(self.model, torch)
+        except (AttributeError, RuntimeError, ImportError, ValueError):
+            logging.getLogger(__name__).warning('8ビット量子化を利用できないため通常精度で予測します')
+
+    def generate(self, prompt, cancel):
+        torch, tokenizer, config = self.torch, self.tokenizer, self.model.config
+        tokens = tokenizer.encode(prompt, add_special_tokens=False)
+        ids = [config.bos_token_id] + tokens[-(config.n_positions - 9):]
+        stop = set(tokenizer.all_special_ids) | {config.bos_token_id, config.eos_token_id}
+
+        def decode():
+            return tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+
+        prefix = decode()
+        cache = None
+        with torch.inference_mode():
+            for _ in range(8):
+                check_cancelled(cancel)
+                inputs = ids if cache is None else ids[-1:]
+                output = self.model(input_ids=torch.tensor([inputs]), cache=cache,
+                                    use_cache=True, logits_to_keep=1)
+                check_cancelled(cancel)
+                cache = output.cache if hasattr(output, 'cache') else output.past_key_values
+                token = int(output.logits[0, -1].argmax())
+                if token in stop:
+                    break
+                ids.append(token)
+                decoded = decode()
+                if not decoded.startswith(prefix):
+                    break
+                yield decoded[len(prefix):]
+
+
+def blocks(prefixes):
+    """Decode cumulatively so SentencePiece whitespace stays in its original position."""
+    previous = ''
+    for text in prefixes:
+        if '\ufffd' in text:
+            continue
+        if not text.startswith(previous) or len(text) > 12 or not text.isprintable():
+            break
+        piece = text[len(previous):]
+        if not piece.strip():
+            continue
+        yield piece
+        previous = text
+        if any(c in piece for c in '。、！？!?') or len(text) == 12:
+            break
+
+
+class Predictions:
+    """One running request and one replaceable slot. Only the UI thread calls update."""
+    def __init__(self, path, wake, factory=Rinna):
+        self.key = self.pending = None
+        self.result = ()
+        self.cancel = threading.Event()
+        self.condition = threading.Condition()
+        self.closed = False
+        self.wake = wake
+        self.thread = threading.Thread(target=self._run, args=(path, factory),
+                                       name='rinna', daemon=True)
+        self.thread.start()
+
+    def update(self, key, prompt=''):
+        with self.condition:
+            if key != self.key:
+                self.cancel.set()
+                self.cancel = threading.Event()
+                self.key, self.result = key, ()
+                self.pending = (prompt, self.cancel) if key is not None else None
+                self.condition.notify()
+            return self.result
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.cancel.set()
+            self.condition.notify()
+        self.thread.join(timeout=1)
+
+    def _run(self, path, factory):
+        log = logging.getLogger(__name__)
+        model = None
+        load_delay = 0.25
+        # Warm up immediately. After a load failure, retry only on demand.
+        while True:
+            if model is None:
+                try:
+                    model = factory(path)
+                except Exception:
+                    log.exception('続き予測モデルの読み込みに失敗しました')
+                    with self.condition:
+                        self.condition.wait_for(lambda: self.closed, timeout=load_delay)
+                        self.condition.wait_for(lambda: self.closed or self.pending)
+                        if self.closed:
+                            return
+                    load_delay = min(5, load_delay * 2)
+                    continue
+            with self.condition:
+                self.condition.wait_for(lambda: self.closed or self.pending)
+                if self.closed:
+                    return
+                prompt, cancel = self.pending
+                self.pending = None
+            for attempt in range(2):
+                try:
+                    check_cancelled(cancel)
+                    started = time.perf_counter()
+                    result = ()
+                    for piece in blocks(model.generate(prompt, cancel)):
+                        result += (piece,)
+                        with self.condition:
+                            check_cancelled(cancel)
+                            # A retry starts at token one. Keep the displayed
+                            # prefix and its hotkeys stable while it catches up.
+                            if len(result) <= len(self.result):
+                                if self.result[:len(result)] != result:
+                                    break
+                                continue
+                            self.result = result
+                        self.wake()
+                    log.debug('続き予測: %.1fms / %dブロック',
+                              (time.perf_counter() - started) * 1000, len(result))
+                    break
+                except ConversionCancelled:
+                    break
+                except Exception:
+                    log.warning('続き予測に失敗しました', exc_info=True)
+                    if attempt or cancel.wait(0.08):
+                        break

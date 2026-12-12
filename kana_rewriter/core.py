@@ -26,6 +26,7 @@ class Config:
     hotkey_quit: str = ""
     auto_replace_on_ime_commit: bool = False
     preview_enabled: bool = True
+    completion_model_path: str = ""
     tsf_edit_path: str = ""
     edit_backend: str = "auto"
     uia_ime_check: str = "auto"
@@ -34,6 +35,8 @@ class Config:
     uia_readback_initial_delay_ms: int = 0
 
     def __post_init__(self):
+        if not isinstance(self.completion_model_path, str):
+            raise ValueError("completion_model_pathはモデルのフォルダーまたは空文字列です")
         if type(self.preview_enabled) is not bool:
             raise ValueError("preview_enabledは真偽値です")
         if type(self.auto_replace_on_ime_commit) is not bool:
@@ -85,6 +88,8 @@ class Config:
         model_path = Path(values.get("model_path", cls.model_path))
         if not model_path.is_absolute():
             values["model_path"] = str(file.parent / model_path)
+        if values.get('completion_model_path') and isinstance(values['completion_model_path'], str):
+            values['completion_model_path'] = str(file.parent / values['completion_model_path'])
         if values.get('tsf_edit_path'):
             edit_path = Path(values['tsf_edit_path'])
             if not edit_path.is_absolute():
@@ -115,6 +120,7 @@ class Converter:
     def __init__(self, config: Config):
         self.config = config
         self.llm = None
+        self._last_preview = None
 
     def load_model(self):
         if self.llm is not None:
@@ -151,6 +157,11 @@ class Converter:
         if c.model_format in {"jinen_v1", "jinen_v2", "zenz_v3_2"}:
             if c.model_format == "jinen_v2":
                 prompt = jinen_v2_prompt(source, left_context, c.context_chars)
+                # The single inference worker serializes preview and commit.
+                # Compare the complete validated model input, including context.
+                preview, self._last_preview = self._last_preview, None
+                if cancel is None and preview and preview[0] == prompt:
+                    return preview[1]
             elif c.model_format == "jinen_v1":
                 prompt = jinen_prompt(source, left_context, c.context_chars)
             else:
@@ -173,6 +184,9 @@ class Converter:
             result = self._validate(payload, completion=True)
             if any(character.isspace() for character in result):
                 raise ValueError("変換専用モデルが空白・改行を出力したため中止しました")
+            if c.model_format == "jinen_v2" and cancel is not None:
+                check_cancelled(cancel)
+                self._last_preview = (prompt, result)
             return result
         context_chars = c.context_chars
         left = left_context[-context_chars:] if context_chars else ""

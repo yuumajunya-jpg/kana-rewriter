@@ -455,12 +455,22 @@ class WatcherTests(unittest.TestCase):
                 monitor.close()
 
     def test_overflow_discards_batch_invalidates_old_edit_and_accepts_next_input(self):
+        self.check_reconnection('overflow')
+
+    def test_transport_error_invalidates_old_edit_and_accepts_next_input(self):
+        for operation in ('drain', 'dropped'):
+            with self.subTest(operation=operation):
+                self.check_reconnection(operation)
+
+    def check_reconnection(self, failure):
         reader, old_probe, new_probe = Mock(), Mock(), Mock()
         reader.now.return_value = 100
         old_probe.start.return_value = old_probe
         new_probe.start.return_value = new_probe
         old_probe.close.return_value = new_probe.close.return_value = True
         old_probe.dropped.return_value = 7
+        if failure != 'overflow':
+            getattr(old_probe, failure).side_effect = RuntimeError('transport')
         new_probe.dropped.return_value = 0
         old_probe.drain.return_value = [event(4, text='欠落したバッチ')]
         new_probe.drain.side_effect = [

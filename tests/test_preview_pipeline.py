@@ -146,6 +146,32 @@ class PreviewPipelineTests(unittest.TestCase):
         self.assertEqual(output['value'][1][1].target, 'ぷれびゅー')
         self.assertEqual(output['wake'].call_count, 2)
 
+    def test_recomposition_does_not_publish_a_blank_frame_or_rebuild_idle_text(self):
+        import threading
+        from kana_rewriter.preview import _read_snapshots, PreviewStream
+        from kana_rewriter.commit_state import Focus
+        focus = Focus((1, 2, 3), (10,), 4)
+        probe = Mock()
+        probe.start.return_value = probe
+        probe.dropped.return_value = 0
+        def edit(text, tick):
+            return dict(kind=3, pid=3, hwnd=2, active=1, text=text, composition_tick=tick,
+                        position_valid=1, left=10, right=20, top=10, bottom=30)
+        probe.drain.side_effect = [[edit('さん', 1)], [edit('さんぽ', 2)], [], []]
+        stop = Mock()
+        stop.wait.side_effect = [False] * 4 + [True]
+        frames = []
+        output = {'lock': threading.Lock(), 'wake': lambda: frames.append(output['value'][1])}
+        stream = PreviewStream()
+        with patch('pathlib.Path.read_text', return_value='{"dll":"preview.dll"}'), \
+                patch('kana_rewriter.preview.PreviewProbe', return_value=probe), \
+                patch('kana_rewriter.preview.PreviewStream', return_value=stream), \
+                patch.object(stream, 'snapshot', wraps=stream.snapshot) as snapshot:
+            _read_snapshots(Config(), output, stop, reader_factory=lambda: Mock(read=lambda: focus),
+                            identity=lambda: focus.target)
+        self.assertEqual([frame[1].target for frame in frames], ['さん', 'さんぽ'])
+        self.assertEqual(snapshot.call_count, 2)
+
     def test_notification_failure_clears_preview_and_reconnects(self):
         from kana_rewriter.preview import _read_snapshots
         from kana_rewriter.commit_state import Focus

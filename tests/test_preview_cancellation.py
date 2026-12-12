@@ -18,11 +18,27 @@ def preview_fixture(converter, pool):
     preview.paused = threading.Event()
     preview.request_lock = threading.Lock()
     preview.cancel = None
+    preview.choice = None
     preview.pause_revision = 0
     return preview
 
 
 class ConversionCancellationTests(unittest.TestCase):
+    def test_jinen_commit_reuses_only_the_last_matching_validated_prompt(self):
+        converter = Converter(Config(model_format='jinen_v2', context_chars=2))
+        converter.llm = Mock()
+        generate = converter.llm.create_completion
+        generate.return_value = {'choices': [{'text': '散歩', 'finish_reason': 'stop'}]}
+        with patch.dict('sys.modules', {'llama_cpp': SimpleNamespace(StoppingCriteriaList=list)}):
+            converter.convert_selection('さんぽ', '今日の', cancel=threading.Event())
+            self.assertEqual(converter.convert_selection('さんぽ', '日の'), '散歩')
+            self.assertEqual(generate.call_count, 1)
+            converter.convert_selection('さんぽ', '日の')
+            self.assertEqual(generate.call_count, 2)
+            converter.convert_selection('さんぽ', '朝の', cancel=threading.Event())
+            converter.convert_selection('さんぽ', '夜の')
+            self.assertEqual(generate.call_count, 4)
+
     def test_cancelled_before_start_never_loads_model(self):
         converter = Converter(Config())
         cancel = threading.Event()
@@ -157,7 +173,7 @@ class PreviewPreemptionTests(unittest.TestCase):
         preview = preview_fixture(Mock(), Mock())
         preview.connection = Mock()
         preview.stop = Mock()
-        preview.stop.wait.side_effect = [False, False, True]
+        preview.stop.is_set.side_effect = [False, False, True]
         preview.connection.poll.side_effect = [True, False, False]
         preview.connection.recv.return_value = (1, TextRegion('', 'さんぽ', ''))
         future = Mock()
@@ -180,7 +196,7 @@ class PreviewPreemptionTests(unittest.TestCase):
             preview.resume()
             yield False
             yield True
-        preview.stop.wait.side_effect = wait_steps()
+        preview.stop.is_set.side_effect = wait_steps()
         preview.connection.poll.side_effect = [True, False, False]
         preview.connection.recv.return_value = (1, TextRegion('', 'さんぽ', ''))
         preview.pause()
