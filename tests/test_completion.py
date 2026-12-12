@@ -12,6 +12,51 @@ from tests.test_auto_ime import FIELD
 
 
 class CompletionTests(unittest.TestCase):
+    def test_cancelled_partial_prediction_is_not_reused(self):
+        ready, release = threading.Event(), threading.Event()
+        def partial_result():
+            yield 'に'
+            release.wait(2)
+            yield 'に行く'
+        model = Mock()
+        model.generate.side_effect = [partial_result(), ['へ']]
+        worker = Predictions('', ready.set, lambda _: model)
+        try:
+            worker.update(1, '散歩')
+            self.assertTrue(ready.wait(2))
+            self.assertEqual(worker.update(1), ('に',))
+            ready.clear()
+            worker.update(None)
+            self.assertEqual(worker.update(2, '散歩'), ())
+            release.set()
+            self.assertTrue(ready.wait(2))
+            self.assertEqual(worker.update(2), ('へ',))
+        finally:
+            release.set()
+            worker.close()
+
+    def test_backspace_reuses_only_completed_predictions(self):
+        model = Mock()
+        model.generate.side_effect = [['に', 'に行く'], ['ます']]
+        changed = threading.Event()
+        worker = Predictions('', changed.set, lambda _: model)
+        try:
+            worker.update(1, '散歩')
+            # The last UI wake can precede the worker finishing the generator.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with worker.condition:
+                    if worker.recent.get('散歩'):
+                        break
+                time.sleep(.005)
+            changed.clear()
+            self.assertEqual(worker.update(2, '散歩に行き'), ())
+            self.assertTrue(changed.wait(2))
+            self.assertEqual(worker.update(3, '散歩'), ('に', '行く'))
+            self.assertEqual(model.generate.call_count, 2)
+        finally:
+            worker.close()
+
     def test_load_and_inference_errors_recover_without_new_input(self):
         ready = threading.Event()
         model = Mock()

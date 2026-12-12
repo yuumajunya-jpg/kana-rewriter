@@ -24,6 +24,36 @@ def preview_fixture(converter, pool):
 
 
 class ConversionCancellationTests(unittest.TestCase):
+    def test_zenz_reuses_previews_only_with_both_contexts_matching(self):
+        converter = Converter(Config(context_chars=2))
+        converter.llm = Mock()
+        generate = converter.llm.create_completion
+        generate.return_value = {'choices': [{'text': '散歩', 'finish_reason': 'stop'}]}
+        with patch.dict('sys.modules', {'llama_cpp': SimpleNamespace(StoppingCriteriaList=list)}):
+            def preview(source):
+                return converter.convert_selection(source, '今朝の', 'に行く', cancel=threading.Event())
+            preview('さんぽ')
+            preview('さんぽに')
+            self.assertEqual(preview('さんぽ'), '散歩')
+            self.assertEqual(converter.convert_selection('さんぽ', '朝の', 'に行'), '散歩')
+            self.assertEqual(generate.call_count, 2)
+            converter.convert_selection('さんぽ', '朝の', 'をする')
+            converter.convert_selection('さんぽ', '夜の', 'に行')
+            self.assertEqual(generate.call_count, 4)
+            with self.assertRaises(ValueError):
+                converter.convert_selection('さんぽ', '</s>朝の', 'に行')
+
+    def test_recent_results_bound_and_expiration(self):
+        from kana_rewriter.core import RecentResults
+        cache = RecentResults()
+        with patch('kana_rewriter.core.time.monotonic', return_value=0) as clock:
+            for i in range(17):
+                cache.put(str(i), i)
+            self.assertIsNone(cache.get('0'))
+            self.assertEqual(cache.get('1'), 1)
+            clock.return_value = 15
+            self.assertIsNone(cache.get('16'))
+
     def test_jinen_commit_reuses_only_the_last_matching_validated_prompt(self):
         converter = Converter(Config(model_format='jinen_v2', context_chars=2))
         converter.llm = Mock()

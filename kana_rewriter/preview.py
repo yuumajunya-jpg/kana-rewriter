@@ -365,9 +365,11 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
     window = PreviewWindow(poll)
     shared['wake'] = window.request_poll
     if getattr(config, 'completion_model_path', ''):
-        from .completion import Predictions
+        from functools import partial
+        from .completion import Predictions, Rinna
         window.choose = choose
-        predictions = Predictions(config.completion_model_path, window.request_poll)
+        predictions = Predictions(config.completion_model_path, window.request_poll,
+                                  partial(Rinna, threads=config.inference_threads))
     connection.send(('ready', window.hwnd))
     reader_thread.start()
     try:

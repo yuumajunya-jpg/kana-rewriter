@@ -61,7 +61,9 @@ class CoreTests(unittest.TestCase):
             module = Mock()
             module.Llama.return_value = Mock()
             with patch.dict("sys.modules", {"llama_cpp": module}):
-                Converter(Config(model_path=file.name, model_format="zenz_v3_2")).load_model()
+                Converter(Config(model_path=file.name, model_format="zenz_v3_2", inference_threads=1)).load_model()
+            self.assertEqual(module.Llama.call_args.kwargs["n_threads"], 1)
+            self.assertEqual(module.Llama.call_args.kwargs["n_threads_batch"], 1)
             self.assertEqual(module.Llama.call_args.kwargs["kv_overrides"],
                              {"tokenizer.ggml.pre": "gpt-2"})
 

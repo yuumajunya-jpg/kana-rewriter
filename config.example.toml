@@ -22,6 +22,7 @@ editor_timeout_seconds = 5 # 編集APIの応答待機。応答不明時は再送
 max_document_chars = 200000 # 本文取得の上限。超えた入力欄は中止
 n_ctx = 0 # GGUFの学習時のコンテキスト長を使用
 n_gpu_layers = 0 # CPU。GPU対応版を入れた場合は -1 で全層をGPUへ
+inference_threads = 0 # 0は自動設定。小型モデルでは1〜2にすると速くなる場合があります
 # 汎用チャットモデルを使う場合: model_format = "chat"
 # jinen v2 smallを使う場合は上のmodel_pathを変更（model_formatは同じ）:
 # model_path = "models/jinen-v2-small-Q5_K_M.gguf"

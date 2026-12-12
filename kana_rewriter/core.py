@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 import logging
+import time
 from pathlib import Path
 import tomllib
 
@@ -33,8 +34,11 @@ class Config:
     editor_timeout_seconds: float = 5
     max_document_chars: int = 200000
     uia_readback_initial_delay_ms: int = 0
+    inference_threads: int = 0
 
     def __post_init__(self):
+        if type(self.inference_threads) is not int or not 0 <= self.inference_threads <= 256:
+            raise ValueError("inference_threadsは0〜256の整数です")
         if not isinstance(self.completion_model_path, str):
             raise ValueError("completion_model_pathはモデルのフォルダーまたは空文字列です")
         if type(self.preview_enabled) is not bool:
@@ -116,11 +120,31 @@ def check_cancelled(cancel):
         raise ConversionCancelled()
 
 
+class RecentResults:
+    """Small per-model FIFO, accessed only by one worker or under its lock."""
+    def __init__(self):
+        self.entries = {}
+
+    def get(self, prompt):
+        now = time.monotonic()
+        while self.entries and next(iter(self.entries.values()))[0] <= now:
+            del self.entries[next(iter(self.entries))]
+        entry = self.entries.get(prompt)
+        return entry[1] if entry else None
+
+    def put(self, prompt, result):
+        self.entries.pop(prompt, None)
+        if len(self.entries) >= 16:
+            del self.entries[next(iter(self.entries))]
+        self.entries[prompt] = (time.monotonic() + 15, result)
+
+
 class Converter:
     def __init__(self, config: Config):
         self.config = config
         self.llm = None
         self._last_preview = None
+        self._zenz_previews = RecentResults()
 
     def load_model(self):
         if self.llm is not None:
@@ -134,10 +158,12 @@ class Converter:
         try:
             overrides = ({"tokenizer.ggml.pre": "gpt-2"}
                          if self.config.model_format == "zenz_v3_2" else None)
+            threads = self.config.inference_threads
+            options = dict(n_threads=threads, n_threads_batch=threads) if threads else {}
             self.llm = Llama(model_path=self.config.model_path, n_ctx=self.config.n_ctx,
                              n_gpu_layers=self.config.n_gpu_layers,
                              chat_format=self.config.chat_format,
-                             kv_overrides=overrides, verbose=False)
+                             kv_overrides=overrides, verbose=False, **options)
         except (ValueError, TypeError) as exc:
             hint = (" zenz系の公式GGUFは独自のpre-tokenizer名を持ちます。"
                     "古いllama-cpp-pythonでは読み込めないため、更新してください。"
@@ -166,6 +192,12 @@ class Converter:
                 prompt = jinen_prompt(source, left_context, c.context_chars)
             else:
                 prompt = zenz_prompt(source, left_context, right_context, c.context_chars)
+                # One serialized worker. Only reuse validated previews with
+                # exactly the same reading and both context windows.
+                cached = self._zenz_previews.get(prompt)
+                if cached is not None:
+                    check_cancelled(cancel)
+                    return cached
             request = {"prompt": prompt, "temperature": 0,
                        "repeat_penalty": 1.0, "max_tokens": c.max_tokens,
                        "stop": ["</s>"], "stream": False, "echo": False}
@@ -187,6 +219,9 @@ class Converter:
             if c.model_format == "jinen_v2" and cancel is not None:
                 check_cancelled(cancel)
                 self._last_preview = (prompt, result)
+            if c.model_format == "zenz_v3_2" and cancel is not None:
+                check_cancelled(cancel)
+                self._zenz_previews.put(prompt, result)
             return result
         context_chars = c.context_chars
         left = left_context[-context_chars:] if context_chars else ""

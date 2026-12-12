@@ -5,7 +5,7 @@ import os
 import threading
 import time
 
-from .core import check_cancelled, ConversionCancelled
+from .core import check_cancelled, ConversionCancelled, RecentResults
 
 
 @dataclass(frozen=True)
@@ -67,10 +67,10 @@ def quantize_cpu(model, torch):
 
 
 class Rinna:
-    def __init__(self, path):
+    def __init__(self, path, threads=0):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
-        torch.set_num_threads(min(4, os.cpu_count() or 1))
+        torch.set_num_threads(threads or min(4, os.cpu_count() or 1))
         self.torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, use_fast=False)
         self.tokenizer.do_lower_case = True
@@ -133,6 +133,7 @@ class Predictions:
     def __init__(self, path, wake, factory=Rinna):
         self.key = self.pending = None
         self.result = ()
+        self.recent = RecentResults()
         self.cancel = threading.Event()
         self.condition = threading.Condition()
         self.closed = False
@@ -146,9 +147,12 @@ class Predictions:
             if key != self.key:
                 self.cancel.set()
                 self.cancel = threading.Event()
-                self.key, self.result = key, ()
-                self.pending = (prompt, self.cancel) if key is not None else None
-                self.condition.notify()
+                cached = self.recent.get(prompt) if key is not None else None
+                self.key, self.result = key, cached or ()
+                self.pending = None
+                if key is not None and cached is None:
+                    self.pending = (prompt, self.cancel)
+                    self.condition.notify()
             return self.result
 
     def close(self):
@@ -199,6 +203,11 @@ class Predictions:
                                 continue
                             self.result = result
                         self.wake()
+                    else:
+                        with self.condition:
+                            check_cancelled(cancel)
+                            if result and result == self.result:
+                                self.recent.put(prompt, result)
                     log.debug('続き予測: %.1fms / %dブロック',
                               (time.perf_counter() - started) * 1000, len(result))
                     break
