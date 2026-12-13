@@ -12,6 +12,38 @@ from tests.test_auto_ime import FIELD
 
 
 class CompletionTests(unittest.TestCase):
+    def test_context_kv_reuses_only_committed_tokens_and_respects_merges(self):
+        from types import SimpleNamespace
+        from kana_rewriter.completion import Rinna
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('Optional ONNX dependency')
+        model = Rinna.__new__(Rinna)
+        model.config = SimpleNamespace(n_head=2, n_layer=1, n_embd=8,
+                                       n_positions=1024, bos_token_id=1, eos_token_id=2)
+        model.tokenizer = Mock(all_special_ids=[1, 2])
+        tokens = {'ab': [3, 4], 'abX': [3, 4, 5], 'abY': [3, 4, 6],
+                  'abc': [3, 7], 'ac': [3, 8], 'acY': [3, 8, 6]}
+        model.tokenizer.encode.side_effect = lambda text, **kw: tokens[text]
+        model.session = Mock()
+        calls = []
+
+        def run(_, feed):
+            ids = feed['ids'][0].tolist()
+            past = feed['past0'].flatten().tolist()
+            calls.append((past, ids))
+            self.assertEqual(feed['positions'][0, 0], len(past))
+            return [np.eye(3)[[2]], np.array(past + ids)]
+
+        model.session.run.side_effect = run
+        for prompt in ('abX', 'abY', 'abc', 'acY'):
+            list(model.generate(prompt, threading.Event(), prompt[:2]))
+        self.assertEqual(calls, [
+            ([], [1, 3, 4]), ([1, 3, 4], [5]), ([1, 3, 4], [6]),
+            ([], [1, 3]), ([1, 3], [7]),
+            ([], [1, 3, 8]), ([1, 3, 8], [6])])
+
     def test_onnx_stream_starts_fresh_after_cancellation(self):
         from types import SimpleNamespace
         from kana_rewriter.completion import Rinna

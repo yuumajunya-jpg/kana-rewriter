@@ -67,6 +67,8 @@ def quantize_cpu(model, torch):
 
 
 class Rinna:
+    _context_kv = None
+
     def __init__(self, path, threads=0, onnx_path=''):
         from transformers import AutoTokenizer
         threads = threads or min(4, os.cpu_count() or 1)
@@ -96,21 +98,33 @@ class Rinna:
         except (AttributeError, RuntimeError, ImportError, ValueError):
             logging.getLogger(__name__).warning('8ビット量子化を利用できないため通常精度で予測します')
 
-    def _onnx_tokens(self, ids, cancel):
+    def _onnx_tokens(self, ids, cancel, context_ids=()):
         import numpy as np
-        # Keep KV tensors local to this generator, including after cancellation.
         cfg = self.config
         shape = (2, 1, cfg.n_head, 0, cfg.n_embd // cfg.n_head)
         cache = [np.empty(shape, dtype=np.float32)] * cfg.n_layer
+
+        def evaluate(start, end, layers):
+            check_cancelled(cancel)
+            feed = {f'past{i}': layer for i, layer in enumerate(layers)}
+            feed['ids'] = np.asarray([ids[start:end]], dtype=np.int64)
+            feed['positions'] = np.arange(start, end, dtype=np.int64)[None]
+            scores, *present = self.session.run(None, feed)
+            check_cancelled(cancel)
+            return scores, present
+
         start = 0
+        if context_ids:
+            # Run the committed prefix separately, even on a cache miss.
+            start = len(context_ids)
+            if self._context_kv is None or self._context_kv[0] != context_ids:
+                _, cache = evaluate(0, start, cache)
+                self._context_kv = context_ids, cache
+            else:
+                cache = self._context_kv[1]
         for _ in range(8):
-            check_cancelled(cancel)
-            feed = {f'past{i}': layer for i, layer in enumerate(cache)}
-            feed['ids'] = np.asarray([ids[start:]], dtype=np.int64)
-            feed['positions'] = np.arange(start, len(ids), dtype=np.int64)[None]
+            scores, cache = evaluate(start, len(ids), cache)
             start = len(ids)
-            scores, *cache = self.session.run(None, feed)
-            check_cancelled(cancel)
             yield int(scores[0].argmax())
 
     def _torch_tokens(self, ids, cancel):
@@ -126,7 +140,7 @@ class Rinna:
                 cache = output.cache if hasattr(output, 'cache') else output.past_key_values
                 yield int(output.logits[0, -1].argmax())
 
-    def generate(self, prompt, cancel):
+    def generate(self, prompt, cancel, context=''):
         tokenizer, config = self.tokenizer, self.config
         tokens = tokenizer.encode(prompt, add_special_tokens=False)
         ids = [config.bos_token_id] + tokens[-(config.n_positions - 9):]
@@ -136,8 +150,19 @@ class Rinna:
             return tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
         prefix = decode()
-        generate = self._onnx_tokens if self.session is not None else self._torch_tokens
-        for token in generate(ids, cancel):
+        if self.session is not None:
+            stable = []
+            if context and prompt.startswith(context) and len(tokens) == len(ids) - 1:
+                # SentencePiece may merge across the boundary. Preserve the
+                # full prompt's tokenization and always evaluate its last ID.
+                left = tokenizer.encode(context, add_special_tokens=False)
+                common = os.path.commonprefix([left, tokens[:-1]])
+                if common:
+                    stable = [config.bos_token_id] + common
+            stream = self._onnx_tokens(ids, cancel, stable)
+        else:
+            stream = self._torch_tokens(ids, cancel)
+        for token in stream:
             if token in stop:
                 break
             ids.append(token)
@@ -178,16 +203,17 @@ class Predictions:
                                        name='rinna', daemon=True)
         self.thread.start()
 
-    def update(self, key, prompt=''):
+    def update(self, key, prompt='', context=''):
         with self.condition:
             if key != self.key:
                 self.cancel.set()
                 self.cancel = threading.Event()
-                cached = self.recent.get(prompt) if key is not None else None
+                cache_key = (prompt, context) if context else prompt
+                cached = self.recent.get(cache_key) if key is not None else None
                 self.key, self.result = key, cached or ()
                 self.pending = None
                 if key is not None and cached is None:
-                    self.pending = (prompt, self.cancel)
+                    self.pending = (prompt, context, cache_key, self.cancel)
                     self.condition.notify()
             return self.result
 
@@ -220,14 +246,16 @@ class Predictions:
                 self.condition.wait_for(lambda: self.closed or self.pending)
                 if self.closed:
                     return
-                prompt, cancel = self.pending
+                prompt, context, cache_key, cancel = self.pending
                 self.pending = None
             for attempt in range(2):
                 try:
                     check_cancelled(cancel)
                     started = time.perf_counter()
                     result = ()
-                    for piece in blocks(model.generate(prompt, cancel)):
+                    stream = (model.generate(prompt, cancel, context) if context
+                              else model.generate(prompt, cancel))
+                    for piece in blocks(stream):
                         result += (piece,)
                         with self.condition:
                             check_cancelled(cancel)
@@ -243,7 +271,7 @@ class Predictions:
                         with self.condition:
                             check_cancelled(cancel)
                             if result and result == self.result:
-                                self.recent.put(prompt, result)
+                                self.recent.put(cache_key, result)
                     log.debug('続き予測: %.1fms / %dブロック',
                               (time.perf_counter() - started) * 1000, len(result))
                     break

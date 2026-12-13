@@ -36,9 +36,12 @@ class Config:
     uia_readback_initial_delay_ms: int = 0
     inference_threads: int = 0
     completion_onnx_path: str = ""
+    completion_context_kv: bool = False
     zenz_kv: str = "off"
 
     def __post_init__(self):
+        if not isinstance(self.completion_context_kv, bool):
+            raise ValueError("completion_context_kvは真偽値です")
         if self.zenz_kv not in ("off", "context", "prefix"):
             raise ValueError("zenz_kvはoff・context・prefixです")
         if type(self.inference_threads) is not int or not 0 <= self.inference_threads <= 256:

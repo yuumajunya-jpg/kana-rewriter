@@ -324,7 +324,11 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
                     region = snapshot[1]
                     before = region.left.removesuffix(region.display_prefix)
                     left = left_context(before, config.context_chars)
-                    parts = predictions.update(gate.generation, left + display.result)
+                    prompt = left + display.result
+                    if config.completion_context_kv and config.completion_onnx_path:
+                        parts = predictions.update(gate.generation, prompt, context=left)
+                    else:
+                        parts = predictions.update(gate.generation, prompt)
                 else:
                     predictions.update(None)
                 tid = (snapshot[5][1] if snapshot else idle.tid) if parts else None

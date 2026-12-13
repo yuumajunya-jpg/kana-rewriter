@@ -52,6 +52,8 @@ def main():
                         help="入力欄の近くの変換プレビューを切り替え")
     parser.add_argument("--completion-model-path", help="続き予測用のrinna GPT-2 xSmallのフォルダー")
     parser.add_argument("--completion-onnx", help="続き予測用の実験版rinna xSmall ONNXファイル")
+    parser.add_argument("--completion-context-kv", action="store_true",
+                        help="rinna ONNXで確定済みの左文脈のKVを再利用する")
     parser.add_argument("--zenz-onnx", help="今回だけかな漢字変換に使うzenz v3.2 xSmall ONNXファイル")
     parser.add_argument("--zenz-kv", choices=("off", "context", "prefix"),
                         help="zenz ONNXの入力間KV再利用。contextは文脈のみ、prefixは読みの共通部分も含む")
@@ -97,6 +99,10 @@ def _run(args, benchmarking):
     try:
         config = Config.load(args.config) if args.config else Config()
         overrides = {}
+        if args.completion_context_kv:
+            if not (args.completion_onnx or config.completion_onnx_path):
+                raise ValueError("--completion-context-kvにはrinna ONNXモデルが必要です")
+            overrides["completion_context_kv"] = True
         if args.zenz_onnx:
             overrides.update(model_path=args.zenz_onnx, model_format='zenz_v3_2')
         if args.zenz_kv:
