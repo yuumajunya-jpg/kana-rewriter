@@ -6,6 +6,41 @@ from kana_rewriter.text import TextRegion, split_at_caret, zenz_prompt, jinen_pr
 
 
 class ZenzTests(unittest.TestCase):
+    def test_onnx_cache_excludes_deleted_tokens_and_handles_context_changes(self):
+        try:
+            import numpy as np
+            from kana_rewriter.zenz_onnx import ZenzOnnx
+        except ModuleNotFoundError as exc:
+            self.skipTest(str(exc))
+        model = ZenzOnnx.__new__(ZenzOnnx)
+        model.eos = 3
+        model.tokenizer = Mock()
+        model.tokenizer.encode.side_effect = lambda text, **kw: Mock(ids=list(map(ord, text)))
+        model.tokenizer.decode.return_value = "確認"
+        calls = []
+
+        def run(_, feed):
+            past = feed["past0"].flatten().tolist()
+            ids = feed["ids"][0].tolist()
+            self.assertEqual(feed["positions"][0, 0], len(past))
+            calls.append(("".join(map(chr, past)), "".join(map(chr, ids))))
+            layer = np.array(past + ids).reshape(1, 1, 1, -1, 1)
+            return [np.eye(4)[[3]], *([layer] * 6)]
+
+        model.session = Mock()
+        model.session.run.side_effect = run
+        model.kv_mode = "prefix"
+        for prompt in ("abcX", "abcd", "abc", "abc"):
+            model.complete(prompt, 1, None)
+        self.assertEqual(calls, [("", "abcX"), ("abc", "d"), ("ab", "c"), ("ab", "c")])
+        calls.clear()
+        model.kv_mode = "context"
+        model._previous = None
+        for prompt in ("ab\uee00X", "ab\uee00Y", "ac\uee00Y"):
+            model.complete(prompt, 1, None)
+        self.assertEqual(calls, [("", "ab"), ("ab", "\uee00X"), ("ab", "\uee00Y"),
+                                 ("", "ac"), ("ac", "\uee00Y")])
+
     def test_onnx_rejects_control_output_and_passes_both_contexts(self):
         client = Converter(Config(model_path='model.onnx', context_chars=2))
         client.llm = Mock()

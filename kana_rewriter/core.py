@@ -36,8 +36,11 @@ class Config:
     uia_readback_initial_delay_ms: int = 0
     inference_threads: int = 0
     completion_onnx_path: str = ""
+    zenz_kv: str = "off"
 
     def __post_init__(self):
+        if self.zenz_kv not in ("off", "context", "prefix"):
+            raise ValueError("zenz_kvはoff・context・prefixです")
         if type(self.inference_threads) is not int or not 0 <= self.inference_threads <= 256:
             raise ValueError("inference_threadsは0〜256の整数です")
         if not isinstance(self.completion_onnx_path, str):
@@ -161,6 +164,7 @@ class Converter:
                 raise ValueError('変換用ONNXはzenz_v3_2専用です')
             from .zenz_onnx import ZenzOnnx
             self.llm = ZenzOnnx(self.config.model_path, self.config.inference_threads)
+            self.llm.kv_mode = self.config.zenz_kv
             return
         try:
             from llama_cpp import Llama
