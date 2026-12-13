@@ -2,9 +2,30 @@
 
 Windowsの入力欄で、日本語のかなをローカルAIで漢字かな交じり文へ変換するツールです。
 手動ショートカット、EnterによるIME確定後の自動変換、入力中の変換プレビューに対応します。
-標準モデルは **zenz-v3.2-xsmall / Q5_K_M** です。左右の文脈を使い、対象以外の本文や句読点を保持します。
+Windows 配布版では **zenz** がかな漢字変換を、**rinna** が続きの予測を担当します。
+どちらも ONNX Runtime でローカル実行します。
 
-## セットアップ
+## Windows で使い始める
+
+1. [最新リリース](https://github.com/yuumajunya-jpg/kana-rewriter/releases/latest)の **kana-rewriter-windows-x64-onnx-models.zip** をダウンロードして展開します。
+2. Python 3.12 x64 を用意し、初回だけ `setup-onnx.cmd` を実行します。
+3. `start.cmd` を実行します。文脈長は 32 文字で、両モデルとも文脈限定 KV キャッシュを使います。
+
+[別 PC への導入・動作確認・設定変更](docs/ONNX_WINDOWS.md) ／ [モデルの出典とライセンス](docs/ONNX_LICENSES.md) ／ [推論速度と出力の比較](docs/ONNX_EXPERIMENT.md)
+
+## ソースから ONNX 版を起動する
+
+同梱版の `models/onnx` とビルド済み DLL のフォルダー `build/tsf-edit-probe`、`build/tsf-preview` を、対応するソースの同じ場所にコピーします。
+既存の仮想環境を変更したくない場合は別のフォルダーに展開してください。
+
+```powershell
+.\setup-onnx.cmd
+.\.venv\Scripts\python.exe -m kana_rewriter --config config.onnx.toml
+```
+
+モデルを元の重みから変換する場合と配布 ZIP を作る場合は、[ONNX 版のビルド手順](docs/ONNX_BUILD.md)を参照してください。
+
+## 従来の GGUF 版のセットアップ
 
 Windows 10/11、64ビットPython 3.11以上が必要です。
 ビルド環境のないPCでは、[Windows配布版の手順](docs/WINDOWS_DISTRIBUTION.md)を参照してください。

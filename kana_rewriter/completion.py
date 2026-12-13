@@ -66,19 +66,43 @@ def quantize_cpu(model, torch):
     return model
 
 
+class BundledTokenizer:
+    """Read the exported rinna tokenizer without loading a training framework."""
+    def __init__(self, file):
+        import json
+        from types import SimpleNamespace
+        from tokenizers import Tokenizer
+        data = json.loads(file.read_text(encoding='utf-8'))
+        self.backend = Tokenizer.from_str(data['tokenizer'])
+        self.all_special_ids = data['special_ids']
+        self.config = SimpleNamespace(**data['config'])
+
+    def encode(self, text, *, add_special_tokens):
+        return self.backend.encode(text, add_special_tokens=add_special_tokens).ids
+
+    def decode(self, ids, *, skip_special_tokens, clean_up_tokenization_spaces):
+        return self.backend.decode(ids, skip_special_tokens=skip_special_tokens)
+
+
 class Rinna:
     _context_kv = None
 
     def __init__(self, path, threads=0, onnx_path=''):
-        from transformers import AutoTokenizer
+        from pathlib import Path
         threads = threads or min(4, os.cpu_count() or 1)
-        self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, use_fast=False)
-        self.tokenizer.do_lower_case = True
+        bundled = Path(path) / 'rinna-tokenizer.json'
+        if onnx_path and bundled.is_file():
+            self.tokenizer = BundledTokenizer(bundled)
+            self.config = self.tokenizer.config
+        else:
+            from transformers import AutoTokenizer, AutoConfig
+            self.tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, use_fast=False)
+            self.tokenizer.do_lower_case = True
+            if onnx_path:
+                self.config = AutoConfig.from_pretrained(path, local_files_only=True)
         self.session = None
         if onnx_path:
             import onnxruntime as ort
-            from transformers import AutoConfig
-            self.config = AutoConfig.from_pretrained(path, local_files_only=True)
             options = ort.SessionOptions()
             options.intra_op_num_threads = threads
             options.inter_op_num_threads = 1

@@ -6,6 +6,7 @@ build/
 dist/
 config.toml
 *.gguf
+*.onnx
 models/
 *.log
 logs/

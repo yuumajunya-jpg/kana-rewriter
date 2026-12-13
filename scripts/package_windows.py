@@ -29,7 +29,9 @@ def tsf_artifact(directory, source, build_script):
     return manifest, dll, dll_name
 
 
-def package(output, model, model_format=None, model_name=None):
+def package(output, model, model_format=None, model_name=None, *, onnx=False, bundle_models=False):
+    if (onnx and (model or model_format or model_name)) or (bundle_models and not onnx):
+        raise ValueError("Use --onnx [--bundle-models] separately from GGUF options")
     if sys.platform != "win32" or struct.calcsize("P") != 8 or sys.implementation.name != "cpython":
         raise RuntimeError("Run with 64-bit Windows CPython from the working environment")
     artifacts = [tsf_artifact("tsf-edit-probe", "tsf_edit_probe.cpp", "build_tsf_edit_probe.ps1"),
@@ -50,15 +52,27 @@ def package(output, model, model_format=None, model_name=None):
         bundle = Path(temporary) / "kana-rewriter"
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "site-packages")
         shutil.copytree(ROOT / "kana_rewriter", bundle / "kana_rewriter", ignore=ignore)
-        shutil.copy2(ROOT / "config.example.toml", bundle / "config.toml")
-        shutil.copy2(ROOT / "docs/WINDOWS_DISTRIBUTION.md", bundle / "README.md")
-        shutil.copy2(ROOT / "docs/MODEL_LICENSES.md", bundle / "MODEL_LICENSES.md")
+        if onnx:
+            shutil.copy2(ROOT / "config.onnx.toml", bundle / "config.toml")
+            shutil.copy2(ROOT / "docs/ONNX_WINDOWS.md", bundle / "README.md")
+            shutil.copy2(ROOT / "docs/ONNX_LICENSES.md", bundle / "MODEL_LICENSES.md")
+            for name in ("requirements-onnx.txt", "setup-onnx.cmd"):
+                shutil.copy2(ROOT / name, bundle / name)
+        else:
+            shutil.copy2(ROOT / "config.example.toml", bundle / "config.toml")
+            shutil.copy2(ROOT / "docs/WINDOWS_DISTRIBUTION.md", bundle / "README.md")
+            shutil.copy2(ROOT / "docs/MODEL_LICENSES.md", bundle / "MODEL_LICENSES.md")
         for manifest, dll, dll_name in artifacts:
             target = bundle / "build" / manifest.parent.name
             target.mkdir(parents=True)
             shutil.copy2(dll, target / dll_name)
             shutil.copy2(manifest, target / "latest.json")
         (bundle / "models").mkdir()
+        if bundle_models:
+            destination = bundle / "models/onnx"
+            destination.mkdir()
+            for name in ("zenz.onnx", "rinna.onnx", "rinna-tokenizer.json"):
+                shutil.copy2(ROOT / "models/onnx" / name, destination / name)
         if model:
             name = model_name or model.name
             target = bundle / "models" / name
@@ -106,7 +120,7 @@ def package(output, model, model_format=None, model_name=None):
                   hashlib.sha256(file.read_bytes()).hexdigest()
                   for file in bundle.rglob("*") if file.is_file() and "__pycache__" not in file.parts}
         (bundle / "bundle-manifest.json").write_text(json.dumps({
-            "requires_python": ">=3.11 (64-bit)", "architecture": "win_amd64",
+            "requires_python": "3.12 (64-bit)" if onnx else ">=3.11 (64-bit)", "architecture": "win_amd64",
             "sha256": hashes}, indent=2), encoding="utf-8")
         output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
@@ -122,6 +136,8 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=Path, help="Optional GGUF; confirm redistribution rights before sharing")
     parser.add_argument("--model-format", help="model_format to write when bundling a model")
     parser.add_argument("--model-name", help="Relative path for the bundled model inside models/")
+    parser.add_argument("--onnx", action="store_true", help="Package the ONNX configuration and setup")
+    parser.add_argument("--bundle-models", action="store_true", help="Include the prepared ONNX models")
     args = parser.parse_args()
     package(args.output.resolve(), args.model.resolve() if args.model else None,
-            args.model_format, args.model_name)
+            args.model_format, args.model_name, onnx=args.onnx, bundle_models=args.bundle_models)

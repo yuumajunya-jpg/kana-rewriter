@@ -27,7 +27,7 @@
 - `context` は初回から読みと前後の文脈を分けて推論し、文脈のトークン列が完全一致した場合のみ再利用する。読みだけの入力では再利用しない。INT8で全経路の出力が一致し、参照表記と104件一致した。通常の一括計算とは「本日中に」の1件が異なった。
 - 別途、文末55例でrinna INT8の最初の予測までを比較した。初回はoff／context／prefixの順で17.0／18.8／17.6 ms。1文字追加時は全方式で予測が出た51例で18.6／15.4／15.6 ms、95パーセンタイルは33.2／28.6／25.6 ms。各例の開始時にKVをリセットした。
 
-ローカル試用は `.\build\run-all-onnx.cmd --zenz-kv context`。単体測定は `python -m scripts.benchmark_zenz_kv build/zenz_eval_pc.onnx context`。ローカルのモデルと評価用CSVはGit管理外。CSVはUTF-8で、stageがnextの行にsource（読み）、prompt（zenz形式）、mode（文末・文中の区別）、expected（参照表記）が必要。`--cases` で指定できる。
+zenz 単体の設定は `zenz_kv = "context"`。単体測定は `python -m scripts.benchmark_zenz_kv build/zenz_eval_pc.onnx context`。ローカルのモデルと評価用CSVはGit管理外。CSVはUTF-8で、stageがnextの行にsource（読み）、prompt（zenz形式）、mode（文末・文中の区別）、expected（参照表記）が必要。`--cases` で指定できる。
 
 ## zenzの出力確認
 
@@ -77,13 +77,13 @@ FP32同士は候補なしを含め全234例で一致した。Q8_0と動的INT8�
 
 別試験でzenzも文脈限定に固定した場合、かな漢字変換開始から最初の予測までの中央値はrinnaの機能を有効にすると初回55例で21.7から24.0 ms、1文字追加51例で18.6から17.7 msになった。
 
-ローカル試用は `.\build\run-all-onnx.cmd --zenz-kv context --completion-context-kv`。単体比較は `python -m scripts.benchmark_rinna_kv`。Git管理外の `build/context_rinna_long.csv` のうちnが16の行を使用し、promptの先頭16文字を確定文脈、targetを参照文とする。詳細は `build/rinna_context_kv.csv` に保存される。
+配布版では `completion_context_kv = true` を設定済み。単体比較は `python -m scripts.benchmark_rinna_kv`。Git管理外の `build/context_rinna_long.csv` のうちnが16の行を使用し、promptの先頭16文字を確定文脈、targetを参照文とする。詳細は `build/rinna_context_kv.csv` に保存される。
 
 トークン化と累積デコードだけの試験では、234例と境界条件10例でTransformers経由が0.109 ms、内部トークナイザー直接呼び出しが0.055 ms。直接SentencePieceを使うと7件で入力IDが変わった。生成部分だけを単独で復号する方法では空白の扱いなどに差が出た。短縮幅が小さいため従来の処理を維持した。
 
 ## zenzの試用手順
 
-[Miwa-Keita/zenz-v3.2-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall/tree/a5985b590c984e71d7d6088551aaec557508d4d2) のBF16重みをFP32に展開し、さらにチャネル別INT8に変換した。元モデルの表示ライセンスは[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。生成物はローカルの検証用で、リポジトリには含めていない。
+[Miwa-Keita/zenz-v3.2-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall/tree/a5985b590c984e71d7d6088551aaec557508d4d2) のBF16重みをFP32に展開し、さらにチャネル別INT8に変換した。元モデルの表示ライセンスは[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)。モデルは Git 管理外とし、INT8 版を [モデル同梱 ZIP](ONNX_WINDOWS.md) で配布する。
 
 変換にはonnx、onnxruntime、safetensors、numpy、ml_dtypes、tokenizersを使用する。実行にはonnxruntime、numpy、tokenizersが必要。リポジトリのルートで実行する。
 
