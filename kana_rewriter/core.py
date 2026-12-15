@@ -37,9 +37,39 @@ class Config:
     inference_threads: int = 0
     completion_onnx_path: str = ""
     completion_context_kv: bool = False
+    completion_phrases: bool = False
+    completion_min_probability: float = 0.15
+    completion_max_chars: int = 16
     zenz_kv: str = "off"
+    completion_split_punctuation: bool = False
+    completion_lora_path: str = ""
+    completion_business: bool = False
+    completion_context_chars: int | None = None
+    completion_threads: int = 0
+
+    @property
+    def prediction_chars(self):
+        return self.context_chars if self.completion_context_chars is None else self.completion_context_chars
 
     def __post_init__(self):
+        if type(self.prediction_chars) is not int or not 0 <= self.prediction_chars <= 1000:
+            raise ValueError("completion_context_charsは0〜1000の整数です")
+        if not isinstance(self.completion_business, bool):
+            raise ValueError("completion_businessは真偽値です")
+        if type(self.completion_threads) is not int or not 0 <= self.completion_threads <= 256:
+            raise ValueError("completion_threadsは0〜256の整数です")
+        if not isinstance(self.completion_lora_path, str) or (
+                self.completion_lora_path and not str(self.completion_model_path).lower().endswith(".gguf")):
+            raise ValueError("completion_lora_pathにはGGUF予測モデルが必要です")
+        if not isinstance(self.completion_split_punctuation, bool):
+            raise ValueError("completion_split_punctuationは真偽値です")
+        if (type(self.completion_min_probability) not in (int, float)
+                or not 0 <= self.completion_min_probability <= 1):
+            raise ValueError("completion_min_probabilityは0〜1の数値です")
+        if type(self.completion_max_chars) is not int or not 1 <= self.completion_max_chars <= 24:
+            raise ValueError("completion_max_charsは1〜24の整数です")
+        if not isinstance(self.completion_phrases, bool):
+            raise ValueError("completion_phrasesは真偽値です")
         if not isinstance(self.completion_context_kv, bool):
             raise ValueError("completion_context_kvは真偽値です")
         if self.zenz_kv not in ("off", "context", "prefix"):
@@ -105,6 +135,8 @@ class Config:
             values['completion_model_path'] = str(file.parent / values['completion_model_path'])
         if values.get('completion_onnx_path') and isinstance(values['completion_onnx_path'], str):
             values['completion_onnx_path'] = str(file.parent / values['completion_onnx_path'])
+        if values.get('completion_lora_path') and isinstance(values['completion_lora_path'], str):
+            values['completion_lora_path'] = str(file.parent / values['completion_lora_path'])
         if values.get('tsf_edit_path'):
             edit_path = Path(values['tsf_edit_path'])
             if not edit_path.is_absolute():

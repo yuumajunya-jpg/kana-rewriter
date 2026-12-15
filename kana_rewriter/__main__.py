@@ -50,7 +50,7 @@ def main():
     parser.add_argument("--text", help="ウィンドウを操作せず、接続・変換を確認")
     parser.add_argument("--preview", action=argparse.BooleanOptionalAction, default=None,
                         help="入力欄の近くの変換プレビューを切り替え")
-    parser.add_argument("--completion-model-path", help="続き予測用のrinna GPT-2 xSmallのフォルダー")
+    parser.add_argument("--completion-model-path", help="続き予測用のモデルフォルダーまたはGGUFファイル")
     parser.add_argument("--completion-onnx", help="続き予測用の実験版rinna xSmall ONNXファイル")
     parser.add_argument("--completion-context-kv", action="store_true",
                         help="rinna ONNXで確定済みの左文脈のKVを再利用する")
@@ -195,7 +195,7 @@ def run_windows(converter, config, debug=False, timings=False, preview=False):
         if config.auto_replace_on_ime_commit or completion:
             from .auto_ime import AutoImeMonitor
             from .tsf_edit import TsfCommitEditor
-            tsf_editor = TsfCommitEditor(config.tsf_edit_path, config.context_chars if completion else 0)
+            tsf_editor = TsfCommitEditor(config.tsf_edit_path, config.prediction_chars if completion else 0)
             auto_monitor = AutoImeMonitor(config, waiter.wake, probe_factory=tsf_editor.probe_factory)
             auto_monitor.start()
         flush_logs()
@@ -251,7 +251,7 @@ def run_windows(converter, config, debug=False, timings=False, preview=False):
                         auto_monitor.begin()
                         choice_failed = False
                         try:
-                            tsf_editor.apply_choice(selected, choice_id, config.context_chars)
+                            tsf_editor.apply_choice(selected, choice_id, config.prediction_chars)
                             print("予測を確定しました", flush=True)
                         except RestartRequired as exc:
                             print(exc, flush=True)

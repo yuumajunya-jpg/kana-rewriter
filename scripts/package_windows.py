@@ -29,7 +29,9 @@ def tsf_artifact(directory, source, build_script):
     return manifest, dll, dll_name
 
 
-def package(output, model, model_format=None, model_name=None, *, onnx=False, bundle_models=False):
+def package(output, model, model_format=None, model_name=None, *, onnx=False, bundle_models=False, lfm=False):
+    if lfm and (model or model_format or model_name or onnx or bundle_models):
+        raise ValueError("Use --lfm alone")
     if (onnx and (model or model_format or model_name)) or (bundle_models and not onnx):
         raise ValueError("Use --onnx [--bundle-models] separately from GGUF options")
     if sys.platform != "win32" or struct.calcsize("P") != 8 or sys.implementation.name != "cpython":
@@ -52,7 +54,16 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
         bundle = Path(temporary) / "kana-rewriter"
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "site-packages")
         shutil.copytree(ROOT / "kana_rewriter", bundle / "kana_rewriter", ignore=ignore)
-        if onnx:
+        if lfm:
+            for src, dest in [
+                ("config.lfm.toml", "config.toml"), ("docs/LFM_WINDOWS.md", "README.md"),
+                ("docs/LFM_LICENSES.md", "MODEL_LICENSES.md"),
+                ("docs/LIQUID_LICENSE.txt", "LIQUID_LICENSE.txt"),
+                ("setup-lfm.cmd", "setup-lfm.cmd"), ("requirements-onnx.txt", "requirements-onnx.txt"),
+            ]:
+                shutil.copy2(ROOT / src, bundle / dest)
+            shutil.copy2(ROOT / "build/wheels/llama_cpp_python-0.3.36-py3-none-win_amd64.whl", bundle)
+        elif onnx:
             shutil.copy2(ROOT / "config.onnx.toml", bundle / "config.toml")
             shutil.copy2(ROOT / "docs/ONNX_WINDOWS.md", bundle / "README.md")
             shutil.copy2(ROOT / "docs/ONNX_LICENSES.md", bundle / "MODEL_LICENSES.md")
@@ -68,6 +79,10 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
             shutil.copy2(dll, target / dll_name)
             shutil.copy2(manifest, target / "latest.json")
         (bundle / "models").mkdir()
+        if lfm:
+            (bundle / "models/onnx").mkdir()
+            for name in ("onnx/zenz.onnx", "mail-june-avg.gguf"):
+                shutil.copy2(ROOT / "models" / name, bundle / "models" / name)
         if bundle_models:
             destination = bundle / "models/onnx"
             destination.mkdir()
@@ -120,7 +135,7 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
                   hashlib.sha256(file.read_bytes()).hexdigest()
                   for file in bundle.rglob("*") if file.is_file() and "__pycache__" not in file.parts}
         (bundle / "bundle-manifest.json").write_text(json.dumps({
-            "requires_python": "3.12 (64-bit)" if onnx else ">=3.11 (64-bit)", "architecture": "win_amd64",
+            "requires_python": "3.12 (64-bit)" if onnx or lfm else ">=3.11 (64-bit)", "architecture": "win_amd64",
             "sha256": hashes}, indent=2), encoding="utf-8")
         output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
@@ -138,6 +153,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-name", help="Relative path for the bundled model inside models/")
     parser.add_argument("--onnx", action="store_true", help="Package the ONNX configuration and setup")
     parser.add_argument("--bundle-models", action="store_true", help="Include the prepared ONNX models")
+    parser.add_argument("--lfm", action="store_true", help="Package zenz and the June LFM adapter")
     args = parser.parse_args()
     package(args.output.resolve(), args.model.resolve() if args.model else None,
-            args.model_format, args.model_name, onnx=args.onnx, bundle_models=args.bundle_models)
+            args.model_format, args.model_name, onnx=args.onnx, bundle_models=args.bundle_models, lfm=args.lfm)

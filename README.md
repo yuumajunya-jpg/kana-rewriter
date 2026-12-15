@@ -2,16 +2,13 @@
 
 Windowsの入力欄で、日本語のかなをローカルAIで漢字かな交じり文へ変換するツールです。
 手動ショートカット、EnterによるIME確定後の自動変換、入力中の変換プレビューに対応します。
-Windows 配布版では **zenz** がかな漢字変換を、**rinna** が続きの予測を担当します。
-どちらも ONNX Runtime でローカル実行します。
+Windows 配布版は zenz ONNX でかな漢字変換を行い、LFM2.5-1.2B-JP-202606 と業務文向け LoRA で続きを予測します。
 
 ## Windows で使い始める
 
-1. [最新リリース](https://github.com/yuumajunya-jpg/kana-rewriter/releases/latest)の **kana-rewriter-windows-x64-onnx-models.zip** をダウンロードして展開します。
-2. Python 3.12 x64 を用意し、初回だけ `setup-onnx.cmd` を実行します。
-3. `start.cmd` を実行します。文脈長は 32 文字で、両モデルとも文脈限定 KV キャッシュを使います。
+[最新リリース](https://github.com/yuumajunya-jpg/kana-rewriter/releases/latest) から **kana-rewriter-windows-x64-lfm.zip** を展開します。Python 3.12 x64 を用意し、初回は `setup-lfm.cmd`、以降は `start.cmd` を実行します。
 
-[別 PC への導入・動作確認・設定変更](docs/ONNX_WINDOWS.md) ／ [モデルの出典とライセンス](docs/ONNX_LICENSES.md) ／ [推論速度と出力の比較](docs/ONNX_EXPERIMENT.md)
+[Windows セットアップと操作](docs/LFM_WINDOWS.md) ／ [モデルとライセンス](docs/LFM_LICENSES.md) ／ [従来の ONNX 版](docs/ONNX_WINDOWS.md)
 
 ## ソースから ONNX 版を起動する
 

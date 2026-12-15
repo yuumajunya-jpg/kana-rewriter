@@ -44,6 +44,92 @@ class CompletionTests(unittest.TestCase):
             ([], [1, 3]), ([1, 3], [7]),
             ([], [1, 3, 8]), ([1, 3, 8], [6])])
 
+    def test_small_preserves_repeated_words_across_caret(self):
+        from types import SimpleNamespace
+        from kana_rewriter.completion import Rinna
+        model = Rinna.__new__(Rinna)
+        model.config = SimpleNamespace(n_layer=12, n_positions=1024, bos_token_id=1, eos_token_id=2)
+        model.session = None
+        model.tokenizer = Mock(all_special_ids=[1, 2])
+        model.tokenizer.encode.return_value = [3, 4]
+        words = ['', '', '', '今後', 'ます', '。']
+        model.tokenizer.decode.side_effect = lambda ids, **kw: ''.join(words[i] for i in ids)
+        model._torch_tokens = Mock(return_value=[4, 5])
+        self.assertEqual(list(blocks(model.generate('今後ます', threading.Event()))), ['ます', '。'])
+
+    def test_only_xsmall_softly_discourages_recent_generated_tokens(self):
+        from types import SimpleNamespace
+        from kana_rewriter.completion import Rinna
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('Optional ONNX dependency')
+        model = Rinna.__new__(Rinna)
+        ids = [0, 1, 2]
+        for layers, generated, score, expected in (
+                (12, 2, 1.5, 1), (6, 1, 1.5, 1), (6, 2, 1.5, 0), (6, 2, 3., 1)):
+            model.config = SimpleNamespace(n_layer=layers)
+            logits = np.array([1., score, 0.])
+            self.assertEqual(model._next_token(logits, ids, generated), expected)
+
+    def test_word_extension_preserves_input_and_cache(self):
+        from types import SimpleNamespace
+        from kana_rewriter.completion import BundledTokenizer, Rinna
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('Optional ONNX dependency')
+        model = Rinna.__new__(Rinna)
+        model.config = SimpleNamespace(n_head=1, n_embd=2, n_layer=1,
+                                       n_positions=1024, bos_token_id=1, eos_token_id=2)
+        model.min_probability = 0.15
+        tok = model.tokenizer = BundledTokenizer.__new__(BundledTokenizer)
+        words = ['', '', '', '問題', 'あり', 'ませ', 'ありません', 'の']
+        tok.all_special_ids = [1, 2]
+        tok.backend = Mock()
+        tok.backend.id_to_token.side_effect = words.__getitem__
+        tok.backend.encode.side_effect = lambda s, **kw: SimpleNamespace(
+            ids=[3] if s == '問題' else [3, 4, 5])
+        tok.backend.decode.side_effect = lambda ids, **kw: ''.join(words[i] for i in ids)
+        tok.prefixes = {'ありませ': [6]}
+        model.session = Mock()
+        model.session.run.side_effect = [
+            [np.array([[0, 0, 0, 0, 0, 0, 5, 6]]), 'prefix'],
+            [np.array([[0, 0, 9, 0, 0, 0, 0, 0]]), 'end']]
+        self.assertEqual(list(model.generate('問題ありませ', threading.Event())), ['ん'])
+        self.assertEqual(model.session.run.call_args_list[1].args[1]['ids'].tolist(), [[6]])
+        self.assertIsNone(tok.extension('ありませ', np.array([10., 0, 0, 0, 0, 0, 0, 0]), .15))
+
+    def test_prediction_settings(self):
+        for value in (-0.1, 1.1, True, '0.5'):
+            with self.assertRaises(ValueError):
+                Config(completion_min_probability=value)
+        for value in (0, 25, True, 2.5):
+            with self.assertRaises(ValueError):
+                Config(completion_max_chars=value)
+
+    def test_adaptive_completion(self):
+        self.assertEqual(list(blocks(['に', 'に行く。次'])), ['に', '行く。'])
+        self.assertEqual(list(blocks(['あ' * 16])), ['あ' * 16])
+        from kana_rewriter.completion import Rinna
+        from types import SimpleNamespace
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('Optional ONNX dependency')
+        model = Rinna.__new__(Rinna)
+        model.config = SimpleNamespace(n_head=1, n_embd=2, n_layer=1)
+        model.min_probability = 0.15
+        model.session = Mock()
+        model.session.run.side_effect = [
+            [np.array([[1000] + [0]*9]), 'past'],
+            [np.zeros((1, 10)), 'past']]
+        ids = [1]
+        tokens = model._onnx_tokens(ids, threading.Event())
+        ids.append(next(tokens))
+        self.assertEqual(ids, [1, 0])
+        self.assertEqual(list(tokens), [])
+
     def test_onnx_stream_starts_fresh_after_cancellation(self):
         from types import SimpleNamespace
         from kana_rewriter.completion import Rinna
@@ -213,11 +299,25 @@ class CompletionTests(unittest.TestCase):
                 patch('kana_rewriter.preview_window.PreviewWindow', return_value=window) as create:
             _preview_window(Config(completion_model_path='model', context_chars=2), connection, reader)
 
+    def test_optional_punctuation_selection(self):
+        from kana_rewriter.completion import separate_punctuation
+        self.assertFalse(Config().completion_split_punctuation)
+        with self.assertRaises(ValueError):
+            Config(completion_split_punctuation='false')
+        for mark in '。、！？!?':
+            for n in range(5):
+                parts = ('あ',)*n + ('です'+mark,)
+                result = separate_punctuation(parts)
+                self.assertEqual(''.join(result), ''.join(parts))
+                self.assertEqual(result, ('あ',)*n + ('です',mark) if n<4 else parts)
+        for parts in [(), ('。',), ('明日','です'), ('明日','です','。')]:
+            self.assertEqual(separate_punctuation(parts),parts)
+
     def test_tokens_and_termination(self):
         self.assertEqual(list(blocks(['山', '山へ', '山へ行く', '山へ行く。', '山へ行く。次'])),
                          ['山', 'へ', '行く', '。'])
         self.assertEqual(list(blocks(['�', '朝', '朝 ', '朝 早く', '朝 早く\n'])), ['朝', ' 早く'])
-        self.assertEqual(list(blocks(['先', '先' * 13])), ['先'])
+        self.assertEqual(list(blocks(['先', '先' * 13], max_chars=12)), ['先'])
         self.assertEqual(left_context('前\r\n今日', 3), '\n今日')
         self.assertEqual(left_context('前', 0), '')
 
@@ -288,6 +388,19 @@ class CompletionTests(unittest.TestCase):
         finally:
             release.set()
             worker.close()
+
+    def test_punctuation_is_published_with_text(self):
+        for split, expected in [(False, ('です。',)), (True, ('です','。'))]:
+            model = Mock()
+            model.generate.return_value = ['です。']
+            ready = threading.Event()
+            worker = Predictions('', ready.set, lambda _: model, split_punctuation=split)
+            try:
+                worker.update(1, '今日は晴れ')
+                self.assertTrue(ready.wait(2))
+                self.assertEqual(worker.update(1), expected)
+            finally:
+                worker.close()
 
     def test_retry_extends_visible_prefix_without_replaying_it(self):
         ready = threading.Event()
@@ -455,3 +568,57 @@ class CompletionTests(unittest.TestCase):
                 patch('kana_rewriter.preview_window.PreviewWindow', return_value=window) as create:
             worker.return_value.update.return_value = ()
             _preview_window(Config(completion_model_path='model', context_chars=2), connection, reader)
+
+class PhraseTests(unittest.TestCase):
+    def test_opt_in(self):
+        self.assertFalse(Config().completion_phrases)
+        with self.assertRaises(ValueError):
+            Config(completion_phrases='false')
+
+    def test_suffix_and_boundaries(self):
+        from kana_rewriter.phrase_completion import continuation
+        self.assertEqual(continuation('本当にありがと'), ('う', 'ございます', '。'))
+        self.assertEqual(continuation('今週もよろしくお願いし'), ('ます', '。'))
+        self.assertEqual(continuation('今日は駅前で'), ())
+        self.assertEqual(continuation('また、資料を送付'), ('する', '。'))
+        self.assertEqual(continuation('承知しました。資料を送付'), ('します', '。'))
+
+    def test_intentional_repeat(self):
+        from kana_rewriter.phrase_completion import continuation
+        self.assertEqual(continuation('期待にわくわ'), ('く',))
+        self.assertEqual(continuation('期待にわくわく'), ())
+
+    def test_stream_cancellation_and_length(self):
+        from kana_rewriter.completion import Rinna
+        from kana_rewriter.core import ConversionCancelled
+        model = Rinna.__new__(Rinna)
+        model.phrases = True
+        cancel = threading.Event()
+        self.assertEqual(list(blocks(model.generate('どうもありがと', cancel), 2)), ['う'])
+        stream = model.generate('どうもありがと', cancel)
+        self.assertEqual(next(stream), 'う')
+        cancel.set()
+        with self.assertRaises(ConversionCancelled):
+            next(stream)
+
+    def test_third_cycle_is_discouraged_but_still_possible(self):
+        from types import SimpleNamespace
+        from kana_rewriter.completion import BundledTokenizer, Rinna
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy unavailable')
+        model = Rinna.__new__(Rinna)
+        model.config = SimpleNamespace(n_layer=12)
+        model.tokenizer = BundledTokenizer.__new__(BundledTokenizer)
+        model.tokenizer.ending_bias = {}
+        model.phrases = True
+        scores = np.array([0., 3., 1.])
+        self.assertEqual(model._next_token(scores.copy(), [0, 1, 2], 0), 1)
+        self.assertEqual(model._next_token(scores.copy(), [0, 1, 2, 1, 2], 0), 2)
+        self.assertEqual(model._next_token(scores * 10, [0, 1, 2, 1, 2], 0), 1)
+
+    def test_repeat_measure_excludes_expected_pairs(self):
+        from scripts.benchmark_completion import repeat_flag
+        self.assertFalse(repeat_flag('昨日からどん', 'どん', 'どん増える'))
+        self.assertTrue(repeat_flag('昨日からどんどん', 'どん', '増える'))

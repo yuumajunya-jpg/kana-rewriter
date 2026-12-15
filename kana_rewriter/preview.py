@@ -316,14 +316,14 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
                 if (not snapshot and idle and idle.key != idle_accepted
                         and now - idle_received < 0.5 and now - timestamp < 0.5
                         and window.user.GetForegroundWindow() == idle.target[0]):
-                    left = left_context(idle.left, config.context_chars)
+                    left = left_context(idle.left, config.prediction_chars)
                     parts = predictions.update(idle.key, left)
                 elif (snapshot and snapshot[6] and accepted != gate.generation
                         and gate.accepts(display.completed)
                         and snapshot[1].render(snapshot[1].target) == display.reading):
                     region = snapshot[1]
                     before = region.left.removesuffix(region.display_prefix)
-                    left = left_context(before, config.context_chars)
+                    left = left_context(before, config.prediction_chars)
                     prompt = left + display.result
                     if config.completion_context_kv and config.completion_onnx_path:
                         parts = predictions.update(gate.generation, prompt, context=left)
@@ -370,11 +370,12 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
     shared['wake'] = window.request_poll
     if getattr(config, 'completion_model_path', ''):
         from functools import partial
-        from .completion import Predictions, Rinna
+        from .completion import Predictions, load_predictor
         window.choose = choose
         predictions = Predictions(config.completion_model_path, window.request_poll,
-                                  partial(Rinna, threads=config.inference_threads,
-                                          onnx_path=config.completion_onnx_path))
+                                  partial(load_predictor, config),
+                                  max_chars=config.completion_max_chars,
+                                  split_punctuation=config.completion_split_punctuation)
     connection.send(('ready', window.hwnd))
     reader_thread.start()
     try:

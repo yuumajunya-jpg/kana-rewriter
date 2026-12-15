@@ -74,8 +74,46 @@ class BundledTokenizer:
         from tokenizers import Tokenizer
         data = json.loads(file.read_text(encoding='utf-8'))
         self.backend = Tokenizer.from_str(data['tokenizer'])
+        # A partial word at the caret can be split differently from the
+        # completed word. Only probe suffixes that could extend a vocab item.
+        vocab = self.backend.get_vocab()
+        self.prefixes = {}
+        for word, token in vocab.items():
+            if token not in data['special_ids'] and not word.startswith('▁'):
+                for i in range(1, len(word)):
+                    self.prefixes.setdefault(word[:i], []).append(token)
+        # An exact match competes with extensions, but needs no rewriting.
+        for tail, candidates in self.prefixes.items():
+            if tail in vocab:
+                candidates.append(vocab[tail])
+        self.ending_bias = {
+            vocab[word]: weight
+            for weight, words in (
+                (1.0, '。 ます です する しました します ません た ました いたします'),
+                (1.5, 'ください'),
+                (0.5, 'ね よ か る たい ない こと みる い ん は'),
+                (-0.6, 'ので が 、 から けど という'),
+            )
+            for word in words.split() if word in vocab
+        }
         self.all_special_ids = data['special_ids']
         self.config = SimpleNamespace(**data['config'])
+
+    def extension(self, tail, logits, min_probability):
+        import numpy as np
+        matching = self.prefixes[tail]
+        token = matching[int(logits[matching].argmax())]
+        if self.backend.id_to_token(token) == tail:
+            return None
+        weights = np.exp(logits - logits.max())
+        # Require some support before conditioning, especially for ambiguous
+        # single characters. Otherwise a lone rare match always scores 100%.
+        floor = 0.03 if len(tail) == 1 else 0.001
+        if weights[token] < floor * weights.sum():
+            return None
+        if weights[token] < min_probability * weights[matching].sum():
+            return None
+        return token
 
     def encode(self, text, *, add_special_tokens):
         return self.backend.encode(text, add_special_tokens=add_special_tokens).ids
@@ -84,10 +122,23 @@ class BundledTokenizer:
         return self.backend.decode(ids, skip_special_tokens=skip_special_tokens)
 
 
+def load_predictor(cfg, path=None):
+    path = path or cfg.completion_model_path
+    if path.lower().endswith('.gguf'):
+        from .gguf_completion import GgufCompletion
+        return GgufCompletion(path, cfg)
+    return Rinna(path, cfg.completion_threads or cfg.inference_threads, cfg.completion_onnx_path,
+                 cfg.completion_min_probability, phrases=cfg.completion_phrases)
+
+
 class Rinna:
     _context_kv = None
+    phrases = False
+    min_probability = 0.0
 
-    def __init__(self, path, threads=0, onnx_path=''):
+    def __init__(self, path, threads=0, onnx_path='', min_probability=0.0, *, phrases=False):
+        self.phrases = phrases
+        self.min_probability = min_probability
         from pathlib import Path
         threads = threads or min(4, os.cpu_count() or 1)
         bundled = Path(path) / 'rinna-tokenizer.json'
@@ -122,6 +173,23 @@ class Rinna:
         except (AttributeError, RuntimeError, ImportError, ValueError):
             logging.getLogger(__name__).warning('8ビット量子化を利用できないため通常精度で予測します')
 
+    def _next_token(self, logits, ids, generated):
+        if self.phrases and isinstance(self.tokenizer, BundledTokenizer):
+            # Reduce the prior for a third cycle, allowing natural pairs.
+            for token, weight in self.tokenizer.ending_bias.items():
+                logits[token] += weight
+            for width in range(1, min(12, len(ids) // 2) + 1):
+                if ids[-width:] == ids[-2 * width:-width]:
+                    logits[ids[-width]] -= 6.0
+                    break
+        # Only xSmall needs a nudge away from short loops. Leave the prompt
+        # and the first two predictions alone. A strong repeat can still win.
+        if self.config.n_layer == 6 and generated >= 2:
+            recent = ids[-generated:]
+            for token in set(recent[-2:]):
+                logits[token] -= 1.0 + 3.0 * (recent.count(token) - 1)
+        return int(logits.argmax())
+
     def _onnx_tokens(self, ids, cancel, context_ids=()):
         import numpy as np
         cfg = self.config
@@ -146,25 +214,63 @@ class Rinna:
                 self._context_kv = context_ids, cache
             else:
                 cache = self._context_kv[1]
-        for _ in range(8):
+        remaining = 8
+        if isinstance(getattr(self, 'tokenizer', None), BundledTokenizer):
+            # Never rewind the committed KV prefix. Evaluate each position
+            # once, retaining its cache even when no extension matches.
+            backend = self.tokenizer.backend
+            end = len(ids)
+            for cut in range(max(start + 1, end - 3), end):
+                tail = ''.join(backend.id_to_token(i) for i in ids[cut:])
+                if tail not in self.tokenizer.prefixes:
+                    continue
+                scores, cache = evaluate(start, cut, cache)
+                start = cut
+                token = self.tokenizer.extension(tail, scores[0], self.min_probability)
+                if token is not None:
+                    del ids[cut:]
+                    yield token
+                    remaining -= 1
+                    break
+        for generated in range(8 - remaining, 8):
             scores, cache = evaluate(start, len(ids), cache)
             start = len(ids)
-            yield int(scores[0].argmax())
+            logits = scores[0]
+            token = self._next_token(logits, ids, generated)
+            if self.min_probability:
+                # The largest softmax numerator is 1 after subtracting the max.
+                if np.exp(logits - float(logits[token])).sum() > 1 / self.min_probability:
+                    return
+            yield token
 
     def _torch_tokens(self, ids, cancel):
         torch = self.torch
         cache = None
         with torch.inference_mode():
-            for _ in range(8):
+            for generated in range(8):
                 check_cancelled(cancel)
                 inputs = ids if cache is None else ids[-1:]
                 output = self.model(input_ids=torch.tensor([inputs]), cache=cache,
                                     use_cache=True, logits_to_keep=1)
                 check_cancelled(cancel)
                 cache = output.cache if hasattr(output, 'cache') else output.past_key_values
-                yield int(output.logits[0, -1].argmax())
+                logits = output.logits[0, -1]
+                token = self._next_token(logits, ids, generated)
+                if self.min_probability and logits.float().softmax(dim=-1)[token].item() < self.min_probability:
+                    return
+                yield token
 
     def generate(self, prompt, cancel, context=''):
+        if self.phrases:
+            from .phrase_completion import continuation
+            parts = continuation(prompt)
+            if parts:
+                result = ''
+                for piece in parts:
+                    check_cancelled(cancel)
+                    result += piece
+                    yield result
+                return
         tokenizer, config = self.tokenizer, self.config
         tokens = tokenizer.encode(prompt, add_special_tokens=False)
         ids = [config.bos_token_id] + tokens[-(config.n_positions - 9):]
@@ -196,26 +302,39 @@ class Rinna:
             yield decoded[len(prefix):]
 
 
-def blocks(prefixes):
+def blocks(prefixes, max_chars=16):
     """Decode cumulatively so SentencePiece whitespace stays in its original position."""
     previous = ''
     for text in prefixes:
         if '\ufffd' in text:
             continue
-        if not text.startswith(previous) or len(text) > 12 or not text.isprintable():
+        if not text.startswith(previous) or len(text) > max_chars or not text.isprintable():
             break
         piece = text[len(previous):]
+        for i, char in enumerate(piece):
+            if char in '。、！？!?':
+                yield piece[:i + 1]
+                return
         if not piece.strip():
             continue
         yield piece
         previous = text
-        if any(c in piece for c in '。、！？!?') or len(text) == 12:
+        if len(text) == max_chars:
             break
+
+
+def separate_punctuation(parts):
+    """Keep the full completion available with Alt+Enter and add a text-only stop."""
+    if 0 < len(parts) <= 4 and len(parts[-1]) > 1 and parts[-1][-1] in '。、！？!?':
+        return (*parts[:-1], parts[-1][:-1], parts[-1][-1])
+    return parts
 
 
 class Predictions:
     """One running request and one replaceable slot. Only the UI thread calls update."""
-    def __init__(self, path, wake, factory=Rinna):
+    def __init__(self, path, wake, factory=Rinna, max_chars=16, *, split_punctuation=False):
+        self.split_punctuation = split_punctuation
+        self.max_chars = max_chars
         self.key = self.pending = None
         self.result = ()
         self.recent = RecentResults()
@@ -279,8 +398,10 @@ class Predictions:
                     result = ()
                     stream = (model.generate(prompt, cancel, context) if context
                               else model.generate(prompt, cancel))
-                    for piece in blocks(stream):
+                    for piece in blocks(stream, self.max_chars):
                         result += (piece,)
+                        if self.split_punctuation:
+                            result = separate_punctuation(result)
                         with self.condition:
                             check_cancelled(cancel)
                             # A retry starts at token one. Keep the displayed
