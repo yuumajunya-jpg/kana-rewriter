@@ -5,8 +5,8 @@ import gguf
 
 def extract(source, dest):
     t = next(t for t in gguf.GGUFReader(source).tensors if t.name == 'token_embd.weight')
-    if t.tensor_type.name != 'Q6_K' or t.data.shape != (248320, 1680):
-        raise ValueError("Expected Qwen3.5-2B-Base Q6_K input embeddings")
+    if t.tensor_type.name != 'Q6_K' or t.data.shape not in ((248320, 1680), (248320, 840)):
+        raise ValueError("Expected Qwen3.5 2B or 0.8B Q6_K input embeddings")
     t.data.tofile(dest)
 
 

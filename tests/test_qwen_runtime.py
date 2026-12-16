@@ -8,6 +8,20 @@ from kana_rewriter.core import Config, ConversionCancelled
 
 
 class QwenRuntimeTests(unittest.TestCase):
+    def test_q6_embedding_width(self):
+        import numpy as np
+        from kana_rewriter.qwen_onnx import unpack_rows
+
+        for width in (1024, 2048):
+            rows = np.zeros((3, width // 256 * 210), dtype=np.uint8)
+            blocks = rows.reshape(3, -1, 210)
+            blocks[:, :, 192:208] = np.arange(1, 4)[:, None, None]
+            blocks[:, :, 208:].view('<f2')[:] = 0.5
+            result = unpack_rows(rows)
+            self.assertEqual(result.shape, (3, width))
+            for i in range(3):
+                np.testing.assert_array_equal(result[i], -16 * (i + 1))
+
     def test_configuration(self):
         cfg = Config.load('config.qwen-onnx.toml')
         self.assertTrue(cfg.completion_model_path.endswith('model.onnx'))
@@ -16,7 +30,7 @@ class QwenRuntimeTests(unittest.TestCase):
         self.assertFalse(cfg.auto_replace_on_ime_commit)
         self.assertFalse(cfg.completion_lora_path)
 
-    @unittest.skipUnless(Path('build/qwen-ort/embedding.q6').is_file(), 'local weights required')
+    @unittest.skipUnless(Path('build/q08/embedding.q6').is_file(), 'local weights required')
     def test_runtime(self):
         cfg = Config.load('config.qwen-onnx.toml')
         model = load_predictor(cfg)

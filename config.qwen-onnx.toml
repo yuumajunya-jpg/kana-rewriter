@@ -1,7 +1,7 @@
-# 変換は従来のONNX。続き予測はQwen3.5-2B-Base。
+# 変換は従来のONNX。続き予測はQwen3.5-0.8B-Base。
 model_format = "zenz_v3_2"
 model_path = "models/onnx/zenz.onnx"
-completion_model_path = "build/qwen-ort/model.onnx"
+completion_model_path = "build/q08/model.onnx"
 context_chars = 32
 zenz_kv = "context"
 completion_split_punctuation = true

@@ -1,9 +1,9 @@
 # Windows 版のセットアップ
 
-業務文の続き予測を Qwen3.5-2B-Base の追加学習版に変更しました。かな漢字変換は引き続き zenz です。どちらも ONNX Runtime で PC 内の CPU を使います。ベースモデル、追加学習した重み、トークナイザー、変換モデル、入力欄と連携する DLL はすべて同梱しています。
+業務文の続き予測を Qwen3.5-0.8B-Base の追加学習版（LoRA Rank 16）に変更しました。かな漢字変換は引き続き zenz です。どちらも ONNX Runtime で PC 内の CPU を使います。ベースモデル、追加学習した重み、トークナイザー、変換モデル、入力欄と連携する DLL はすべて同梱しています。
 
 1. Windows 10/11 x64 に [Python 3.12（64 ビット）](https://www.python.org/downloads/windows/) をインストールします。端末で `py -3.12 -V` を確認してください。
-2. 旧版を終了します。[リリース](https://github.com/yuumajunya-jpg/kana-rewriter/releases/tag/v0.1.0-tsf-direct.23) の Assets から **kana-rewriter-windows-x64-qwen-onnx-models.zip** をダウンロードし、右クリックの「すべて展開」で新しいフォルダーに展開します。Source code の ZIP にはモデルと DLL は入っていません。
+2. 旧版を終了します。[リリース](https://github.com/yuumajunya-jpg/kana-rewriter/releases/tag/v0.1.0-tsf-direct.24) の Assets から **kana-rewriter-windows-x64-qwen-onnx-models.zip** をダウンロードし、右クリックの「すべて展開」で新しいフォルダーに展開します。Source code の ZIP にはモデルと DLL は入っていません。
 3. 展開した kana-rewriter フォルダーで **setup-onnx.cmd** を実行します。初回は Python パッケージの導入にインターネット接続が必要です。モデルの追加取得はありません。変換と予測の例が表示され、Setup complete. と出れば準備完了です。
 4. **start.cmd** で起動します。次回からはこの操作だけです。端末を開いたまま、メモ帳で日本語 IME をオンにして「いつもおせわに」と入力します。青い予測候補が出たら Alt+Enter で全体、Alt+J / K / L / セミコロンで先頭から1〜4ブロックを採用します。終了は端末で Ctrl+C です。
 

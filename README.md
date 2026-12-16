@@ -2,7 +2,7 @@
 
 Windowsの入力欄で、日本語のかなをローカルAIで漢字かな交じり文へ変換するツールです。
 手動ショートカット、EnterによるIME確定後の自動変換、入力中の変換プレビューに対応します。
-Windows 配布版は zenz でかな漢字変換を行い、Qwen3.5-2B-Base の業務文向け追加学習版で続きを予測します。両モデルは ONNX Runtime でローカル実行します。
+Windows 配布版は zenz でかな漢字変換を行い、Qwen3.5-0.8B-Base の業務文向け追加学習版（LoRA Rank 16）で続きを予測します。両モデルは ONNX Runtime でローカル実行します。
 
 ## Windows で使い始める
 
@@ -10,7 +10,7 @@ Windows 配布版は zenz でかな漢字変換を行い、Qwen3.5-2B-Base の�
 
 [導入と操作](docs/QWEN_WINDOWS.md) ／ [モデルとライセンス](docs/QWEN_MODELS.md) ／ [旧 LFM 版](docs/LFM_WINDOWS.md)
 
-ソースから同じモデルを使う場合は、配布版の models/qwen の中身を build/qwen-ort に置きます。models/onnx/zenz.onnx と build 内の tsf-edit-probe、tsf-preview も対応する場所にコピーします。依存パッケージは requirements-onnx.txt を使用し、`python -m kana_rewriter --config config.qwen-onnx.toml` で起動します。
+ソースから同じモデルを使う場合は、配布版の models/qwen の中身を build/q08 に置きます。models/onnx/zenz.onnx と build 内の tsf-edit-probe、tsf-preview も対応する場所にコピーします。依存パッケージは requirements-onnx.txt を使用し、`python -m kana_rewriter --config config.qwen-onnx.toml` で起動します。
 
 ## ソースから旧 rinna ONNX 版を起動する
 

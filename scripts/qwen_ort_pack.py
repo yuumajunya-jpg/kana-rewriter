@@ -10,7 +10,7 @@ root=Path('build/qwen-ort')
 root.mkdir(exist_ok=True)
 
 
-def pack():
+def pack(cfg=cfg, root=root):
     index={}
     with (root/'matrices.bin').open('wb') as stream:
         for t in gguf.GGUFReader(cfg.completion_model_path).tensors:

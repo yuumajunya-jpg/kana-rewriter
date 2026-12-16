@@ -19,7 +19,7 @@ def unpack_rows(rows):
     values = (low | (high << 4)).reshape(-1, 16, 16).astype(np.float32) - 32
     scales = blocks[:, 192:208].view(np.int8)
     factor = blocks[:, 208:].view('<f2').astype(np.float32)
-    return (values * (scales * factor)[:, :, None]).reshape(-1, 2048)
+    return (values * (scales * factor)[:, :, None]).reshape(len(rows), -1)
 
 
 class QwenOnnx:
@@ -29,11 +29,17 @@ class QwenOnnx:
         self.eos = self.tokenizer.token_to_id('<|endoftext|>')
         if self.eos != 248044:
             raise ValueError('Expected Qwen3.5 tokenizer')
-        self.emb = np.memmap(graph.with_name('embedding.q6'), dtype=np.uint8,
-                             mode='r', shape=(248320, 1680))
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = cfg.completion_threads or cfg.inference_threads or 4
         self.session = ort.InferenceSession(str(graph), opts, providers=['CPUExecutionProvider'])
+        width = self.session.get_inputs()[0].shape[-1]
+        if width not in (1024, 2048):
+            raise ValueError(f'Unsupported Qwen input width: {width}')
+        embedding = graph.with_name('embedding.q6')
+        row_bytes = width // 256 * 210
+        if embedding.stat().st_size != 248320 * row_bytes:
+            raise ValueError('Q6_K embedding size does not match Qwen graph')
+        self.emb = np.memmap(embedding, dtype=np.uint8, mode='r', shape=(248320, row_bytes))
         inputs = self.session.get_inputs()[4:]
         self.keys = [x.name for x in inputs]
         self.initial = [np.zeros([0 if d == 'past' else d for d in x.shape], np.float32)

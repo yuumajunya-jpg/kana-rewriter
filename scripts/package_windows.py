@@ -58,7 +58,7 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
         shutil.copytree(ROOT / "kana_rewriter", bundle / "kana_rewriter", ignore=ignore)
         if qwen:
             config = (ROOT / "config.qwen-onnx.toml").read_text("utf8")
-            (bundle / "config.toml").write_text(config.replace("build/qwen-ort/", "models/qwen/"), "utf8")
+            (bundle / "config.toml").write_text(config.replace("build/q08/", "models/qwen/"), "utf8")
             for src, dest in [("QWEN_WINDOWS.md", "README.md"), ("QWEN_MODELS.md", "MODEL_LICENSES.md"),
                               ("QWEN_LICENSE.txt", "QWEN_LICENSE.txt")]:
                 shutil.copy2(ROOT / "docs" / src, bundle / dest)
@@ -95,7 +95,7 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
             target = bundle / "models/qwen"
             target.mkdir()
             for name in ("tokenizer.json", "model.onnx", "matrices.bin", "embedding.q6"):
-                shutil.copy2(ROOT / "build/qwen-ort" / name, target)
+                shutil.copy2(ROOT / "build/q08" / name, target)
         elif lfm:
             (bundle / "models/onnx").mkdir()
             for name in ("onnx/zenz.onnx", "mail-june-avg.gguf"):

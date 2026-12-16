@@ -29,12 +29,19 @@ def recurrence():
     return h.make_graph(nodes,'delta',ins,[info('next',state),info('out',vec)])
 
 
-def export():
+def export(cfg=cfg, root=root, adapter=None, filename='model.onnx'):
     index=json.loads((root/'index.json').read_text())
     tensors={t.name:t.data for t in gguf.GGUFReader(cfg.completion_model_path).tensors if t.tensor_type.name=='F32'}
-    factors={t.name:t.data.T.astype('f') for t in gguf.GGUFReader(cfg.completion_lora_path).tensors}
+    if adapter is None and not cfg.completion_lora_path:
+        factors={}
+    elif adapter is None:
+        factors={t.name:t.data.T.astype('f') for t in gguf.GGUFReader(cfg.completion_lora_path).tensors}
+    else:
+        with np.load(adapter, allow_pickle=False) as weights:
+            factors={k:v.T.astype('f') for k,v in weights.items()}
+        assert len(factors)==144
     nodes,init=[],[]
-    ins=[info('x',['n',2048]),info('cos',['n',1,64]),info('sin',['n',1,64]),info('mask',['n','total'])]
+    ins=[info('x',['n',index['token_embd.weight'][2]]),info('cos',['n',1,64]),info('sin',['n',1,64]),info('mask',['n','total'])]
     outs=[]
     def const(a):
         key='c'+str(len(init))
@@ -130,7 +137,7 @@ def export():
     logits=linear(norm(x,'output_norm'),'token_embd')
     graph=h.make_graph(nodes,'qwen35',ins,[info(logits,[1,248320])]+outs,init)
     model=h.make_model(graph,ir_version=10,opset_imports=[h.make_opsetid('',18),h.make_opsetid('com.microsoft',1)])
-    (root/'model.onnx').write_bytes(model.SerializeToString())
+    (root/filename).write_bytes(model.SerializeToString())
 
 
 if __name__=='__main__':
