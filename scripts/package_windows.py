@@ -29,7 +29,9 @@ def tsf_artifact(directory, source, build_script):
     return manifest, dll, dll_name
 
 
-def package(output, model, model_format=None, model_name=None, *, onnx=False, bundle_models=False, lfm=False):
+def package(output, model, model_format=None, model_name=None, *, onnx=False, bundle_models=False, lfm=False, qwen=False):
+    if qwen and (model or model_format or model_name or onnx or bundle_models or lfm):
+        raise ValueError("Use --qwen alone")
     if lfm and (model or model_format or model_name or onnx or bundle_models):
         raise ValueError("Use --lfm alone")
     if (onnx and (model or model_format or model_name)) or (bundle_models and not onnx):
@@ -54,7 +56,15 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
         bundle = Path(temporary) / "kana-rewriter"
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "site-packages")
         shutil.copytree(ROOT / "kana_rewriter", bundle / "kana_rewriter", ignore=ignore)
-        if lfm:
+        if qwen:
+            config = (ROOT / "config.qwen-onnx.toml").read_text("utf8")
+            (bundle / "config.toml").write_text(config.replace("build/qwen-ort/", "models/qwen/"), "utf8")
+            for src, dest in [("QWEN_WINDOWS.md", "README.md"), ("QWEN_MODELS.md", "MODEL_LICENSES.md"),
+                              ("QWEN_LICENSE.txt", "QWEN_LICENSE.txt")]:
+                shutil.copy2(ROOT / "docs" / src, bundle / dest)
+            for name in ("requirements-onnx.txt", "setup-onnx.cmd"):
+                shutil.copy2(ROOT / name, bundle / name)
+        elif lfm:
             for src, dest in [
                 ("config.lfm.toml", "config.toml"), ("docs/LFM_WINDOWS.md", "README.md"),
                 ("docs/LFM_LICENSES.md", "MODEL_LICENSES.md"),
@@ -79,7 +89,14 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
             shutil.copy2(dll, target / dll_name)
             shutil.copy2(manifest, target / "latest.json")
         (bundle / "models").mkdir()
-        if lfm:
+        if qwen:
+            (bundle / "models/onnx").mkdir()
+            shutil.copy2(ROOT / "models/onnx/zenz.onnx", bundle / "models/onnx")
+            target = bundle / "models/qwen"
+            target.mkdir()
+            for name in ("tokenizer.json", "model.onnx", "matrices.bin", "embedding.q6"):
+                shutil.copy2(ROOT / "build/qwen-ort" / name, target)
+        elif lfm:
             (bundle / "models/onnx").mkdir()
             for name in ("onnx/zenz.onnx", "mail-june-avg.gguf"):
                 shutil.copy2(ROOT / "models" / name, bundle / "models" / name)
@@ -135,13 +152,14 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
                   hashlib.sha256(file.read_bytes()).hexdigest()
                   for file in bundle.rglob("*") if file.is_file() and "__pycache__" not in file.parts}
         (bundle / "bundle-manifest.json").write_text(json.dumps({
-            "requires_python": "3.12 (64-bit)" if onnx or lfm else ">=3.11 (64-bit)", "architecture": "win_amd64",
+            "requires_python": "3.12 (64-bit)" if onnx or lfm or qwen else ">=3.11 (64-bit)", "architecture": "win_amd64",
             "sha256": hashes}, indent=2), encoding="utf-8")
         output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
             for file in bundle.rglob("*"):
                 if file.is_file() and "__pycache__" not in file.parts:
-                    archive.write(file, file.relative_to(bundle.parent))
+                    mode = zipfile.ZIP_STORED if file.suffix in (".bin", ".q6") else zipfile.ZIP_DEFLATED
+                    archive.write(file, file.relative_to(bundle.parent), compress_type=mode)
     print(output)
 
 
@@ -154,6 +172,7 @@ if __name__ == "__main__":
     parser.add_argument("--onnx", action="store_true", help="Package the ONNX configuration and setup")
     parser.add_argument("--bundle-models", action="store_true", help="Include the prepared ONNX models")
     parser.add_argument("--lfm", action="store_true", help="Package zenz and the June LFM adapter")
+    parser.add_argument("--qwen", action="store_true", help="Bundle Qwen ONNX and zenz")
     args = parser.parse_args()
     package(args.output.resolve(), args.model.resolve() if args.model else None,
-            args.model_format, args.model_name, onnx=args.onnx, bundle_models=args.bundle_models, lfm=args.lfm)
+            args.model_format, args.model_name, onnx=args.onnx, bundle_models=args.bundle_models, lfm=args.lfm, qwen=args.qwen)

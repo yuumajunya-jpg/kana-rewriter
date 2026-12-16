@@ -7,6 +7,7 @@ if errorlevel 1 python -m venv .venv
 if not exist ".venv\Scripts\python.exe" goto fail
 :install
 set "PYTHONPATH="
+set "PYTHONUTF8=1"
 set "PY=.venv\Scripts\python.exe"
 "%PY%" -c "import sys,struct; assert sys.version_info[:2]==(3,12) and struct.calcsize('P')==8, 'Install 64-bit Python 3.12'"
 if errorlevel 1 goto fail

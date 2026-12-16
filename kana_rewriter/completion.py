@@ -124,6 +124,9 @@ class BundledTokenizer:
 
 def load_predictor(cfg, path=None):
     path = path or cfg.completion_model_path
+    if path.lower().endswith('.onnx'):
+        from .qwen_onnx import QwenOnnx
+        return QwenOnnx(path, cfg)
     if path.lower().endswith('.gguf'):
         from .gguf_completion import GgufCompletion
         return GgufCompletion(path, cfg)

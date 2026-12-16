@@ -2,15 +2,17 @@
 
 Windowsの入力欄で、日本語のかなをローカルAIで漢字かな交じり文へ変換するツールです。
 手動ショートカット、EnterによるIME確定後の自動変換、入力中の変換プレビューに対応します。
-Windows 配布版は zenz ONNX でかな漢字変換を行い、LFM2.5-1.2B-JP-202606 と業務文向け LoRA で続きを予測します。
+Windows 配布版は zenz でかな漢字変換を行い、Qwen3.5-2B-Base の業務文向け追加学習版で続きを予測します。両モデルは ONNX Runtime でローカル実行します。
 
 ## Windows で使い始める
 
-[最新リリース](https://github.com/yuumajunya-jpg/kana-rewriter/releases/latest) から **kana-rewriter-windows-x64-lfm.zip** を展開します。Python 3.12 x64 を用意し、初回は `setup-lfm.cmd`、以降は `start.cmd` を実行します。
+[最新リリース](https://github.com/yuumajunya-jpg/kana-rewriter/releases/latest) の **kana-rewriter-windows-x64-qwen-onnx-models.zip** を新しいフォルダーに展開します。Python 3.12 x64 を用意し、初回は `setup-onnx.cmd`、以降は `start.cmd` を実行します。
 
-[Windows セットアップと操作](docs/LFM_WINDOWS.md) ／ [モデルとライセンス](docs/LFM_LICENSES.md) ／ [従来の ONNX 版](docs/ONNX_WINDOWS.md)
+[導入と操作](docs/QWEN_WINDOWS.md) ／ [モデルとライセンス](docs/QWEN_MODELS.md) ／ [旧 LFM 版](docs/LFM_WINDOWS.md)
 
-## ソースから ONNX 版を起動する
+ソースから同じモデルを使う場合は、配布版の models/qwen の中身を build/qwen-ort に置きます。models/onnx/zenz.onnx と build 内の tsf-edit-probe、tsf-preview も対応する場所にコピーします。依存パッケージは requirements-onnx.txt を使用し、`python -m kana_rewriter --config config.qwen-onnx.toml` で起動します。
+
+## ソースから旧 rinna ONNX 版を起動する
 
 同梱版の `models/onnx` とビルド済み DLL のフォルダー `build/tsf-edit-probe`、`build/tsf-preview` を、対応するソースの同じ場所にコピーします。
 既存の仮想環境を変更したくない場合は別のフォルダーに展開してください。

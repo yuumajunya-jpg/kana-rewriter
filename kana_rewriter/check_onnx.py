@@ -2,13 +2,22 @@
 import sys
 import threading
 
-from .completion import Rinna, blocks
+from .completion import Rinna, blocks, load_predictor
 from .core import Config, Converter
 
 
 def check(path):
     config = Config.load(path)
     converter = Converter(config)
+    if config.completion_model_path.lower().endswith('.onnx'):
+        print('zenz:', converter.convert('さんぽ', '明日は'))
+        predictor = load_predictor(config)
+        for prompt in ('いつも大変お世話に', 'いつも大変お世話になって'):
+            prediction = ''.join(blocks(predictor.generate(prompt, threading.Event())))
+            if not prediction:
+                raise RuntimeError('Qwenの予測を取得できませんでした')
+            print('Qwen:', prompt, '→', prediction)
+        return
     model = Rinna(config.completion_model_path, config.inference_threads,
                   config.completion_onnx_path)
     left = '明日は'
