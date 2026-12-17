@@ -188,6 +188,8 @@ class AutoImeMonitor:
                     try:
                         events = probe.drain()
                         dropped = probe.dropped()
+                        if any(event["kind"] == 7 for event in events):
+                            raise RuntimeError("入力先がTSF監視を終了しました")
                     except (OSError, RuntimeError):
                         self.state.resync(self.reader.now())
                         self.wake()

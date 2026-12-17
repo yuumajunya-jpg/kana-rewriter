@@ -70,12 +70,15 @@ HHOOK host_hook;
 DWORD host_tid;
 HANDLE host_thread;
 bool host_poisoned=false;
+// A slow TSF thread can retain its mapping after the host stops watching.
+// Never clear or reuse that mailbox, even when returning to the same HWND.
+static ULONGLONG host_session=0;
 HANDLE host_edit_done;
 volatile LONG host_edit_busy=0;
 
-std::wstring mapping_name(DWORD pid) { return L"Local\\kana-tsf-edit-" + std::to_wstring(pid); }
-std::wstring event_name(DWORD pid) { return mapping_name(pid)+L"-done"; }
-UINT message_id() { return RegisterWindowMessageW(L"kana-tsf-edit-control-v1"); }
+std::wstring mapping_name(DWORD pid, ULONGLONG session) { return L"Local\\kana-tsf-edit-" + std::to_wstring(pid) + L"-" + std::to_wstring(session); }
+std::wstring event_name(DWORD pid, ULONGLONG session) { return mapping_name(pid,session)+L"-done"; }
+UINT message_id() { return RegisterWindowMessageW(L"kana-tsf-edit-control-v2"); }
 
 class Observer;
 thread_local Observer* observer;
@@ -420,6 +423,13 @@ public:
         emit(Caret,S_OK,left,0,0,rect.right,rect.bottom);
         return S_OK;
     }
+    bool caret_pending=false;
+    void queue_caret() {
+        // TSF may still hold the write lock. Coalesce notifications and read
+        // the final selection on this thread after the edit session returns.
+        if (!caret_pending && window && !stopping() && shared->watch_chars && previous.empty())
+            caret_pending=PostMessageW(window,WM_APP+3,0,0)!=FALSE;
+    }
     void refresh_caret();
     HRESULT request_edit();
     HRESULT finish_composition() {
@@ -511,15 +521,16 @@ public:
         if (SUCCEEDED(hr) && context_source)
             hr=context_source->AdviseSink(IID_ITfTextEditSink,static_cast<ITfTextEditSink*>(this),&text_cookie);
         emit(Context,hr);
+        if (SUCCEEDED(hr)) queue_caret();
     }
     void refresh_focus() { ComPtr<ITfDocumentMgr> doc; if (!stopping() && manager && SUCCEEDED(manager->GetFocus(&doc))) focus(doc.Get()); }
-    HRESULT init(DWORD pid) {
+    HRESULT init(DWORD pid, ULONGLONG session) {
         owner=OpenProcess(SYNCHRONIZE,FALSE,pid);
-        mapping=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,mapping_name(pid).c_str());
+        mapping=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,mapping_name(pid,session).c_str());
         if (!owner || !mapping) return HRESULT_FROM_WIN32(GetLastError());
         shared=static_cast<Shared*>(MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(Shared)));
         if (!shared) return HRESULT_FROM_WIN32(GetLastError());
-        edit_done=OpenEventW(EVENT_MODIFY_STATE,FALSE,event_name(pid).c_str());
+        edit_done=OpenEventW(EVENT_MODIFY_STATE,FALSE,event_name(pid,session).c_str());
         if (!edit_done) return HRESULT_FROM_WIN32(GetLastError());
         using GetManager=HRESULT(WINAPI*)(ITfThreadMgr**);
         HMODULE tsf=GetModuleHandleW(L"msctf.dll");
@@ -546,6 +557,7 @@ public:
     }
     void detach() {
         bool clean=!failed;
+        failed=true;  // Ignore reentrant and late sink calls during/after retirement.
         clean=SUCCEEDED(clear_context()) && clean;
         if (manager_source && manager_cookie!=TF_INVALID_COOKIE)
             clean=SUCCEEDED(manager_source->UnadviseSink(manager_cookie)) && clean;
@@ -609,6 +621,7 @@ public:
         ++busy;
         live_text.clear();
         try { read_edit(edited,cookie); } catch (...) { previous.clear(); emit(Error,E_FAIL); }
+        queue_caret();
         --busy; return S_OK;
     }
     void read_edit(ITfContext* edited,TfEditCookie cookie) {
@@ -824,6 +837,7 @@ public:
         shared->result=static_cast<DWORD>(hr);
         MemoryBarrier(); InterlockedExchange(&shared->edit_state,3);
         SetEvent(owner->edit_done);
+        if (!read_only && hr==S_OK) owner->queue_caret();
         return hr;
     }
 };
@@ -871,7 +885,15 @@ LRESULT CALLBACK control_window(HWND hwnd,UINT message,WPARAM wparam,LPARAM lpar
         }
         return 0;
     }
+    if (message==WM_APP+3 && state) {
+        if (state->caret_pending) {
+            state->caret_pending=false;
+            try { state->refresh_caret(); } catch (...) { state->clear_caret(); }
+        }
+        return 0;
+    }
     if (message==WM_TIMER && state && !state->stopping()) {
+        state->caret_pending=false;
         try { state->refresh_caret(); } catch (...) { state->clear_caret(); }
         return 0;
     }
@@ -896,7 +918,7 @@ LRESULT CALLBACK ProbeHook(int code,WPARAM wparam,LPARAM lparam) {
             try {
                 state=new Observer();
                 HRESULT hr;
-                { Observer::Busy guard(state->busy); hr=state->init(static_cast<DWORD>(msg->wParam)); }
+                { Observer::Busy guard(state->busy); hr=state->init(static_cast<DWORD>(msg->wParam),msg->lParam); }
                 if (SUCCEEDED(hr)) observer=state;
                 else { { Observer::Busy guard(state->busy); state->detach(); } state->Release(); }
             } catch (...) {
@@ -912,17 +934,18 @@ extern "C" __declspec(dllexport) DWORD WINAPI ProbeProtocolVersion() { return 10
 extern "C" __declspec(dllexport) BOOL WINAPI StartProbe(DWORD tid) {
     if (!tid || host_poisoned) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     if (host_mapping) { SetLastError(ERROR_ALREADY_EXISTS); return FALSE; }
-    host_edit_done=CreateEventW(nullptr,FALSE,FALSE,event_name(GetCurrentProcessId()).c_str());
+    ULONGLONG session=++host_session;
+    host_edit_done=CreateEventW(nullptr,FALSE,FALSE,event_name(GetCurrentProcessId(),session).c_str());
     if (!host_edit_done) return FALSE;
     host_thread=OpenThread(SYNCHRONIZE,FALSE,tid);
     if (!host_thread) { CloseHandle(host_edit_done); host_edit_done=nullptr; return FALSE; }
-    host_mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Shared),mapping_name(GetCurrentProcessId()).c_str());
+    host_mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Shared),mapping_name(GetCurrentProcessId(),session).c_str());
     if (!host_mapping) { CloseHandle(host_thread); host_thread=nullptr; CloseHandle(host_edit_done); host_edit_done=nullptr; return FALSE; }
     host_shared=static_cast<Shared*>(MapViewOfFile(host_mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(Shared)));
     if (!host_shared) { CloseHandle(host_mapping); host_mapping=nullptr; CloseHandle(host_thread); host_thread=nullptr; CloseHandle(host_edit_done); host_edit_done=nullptr; return FALSE; }
     ZeroMemory(host_shared,sizeof(Shared)); host_tid=tid;
     host_hook=SetWindowsHookExW(WH_GETMESSAGE,ProbeHook,module_handle,tid);
-    if (!host_hook || !PostThreadMessageW(tid,message_id(),GetCurrentProcessId(),0)) {
+    if (!host_hook || !PostThreadMessageW(tid,message_id(),GetCurrentProcessId(),static_cast<LPARAM>(session))) {
         DWORD error=GetLastError(); if (host_hook) UnhookWindowsHookEx(host_hook);
         UnmapViewOfFile(host_shared); CloseHandle(host_mapping); host_shared=nullptr; host_mapping=nullptr;
         CloseHandle(host_thread); host_thread=nullptr;
@@ -1023,6 +1046,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI CaptureCommitContext(ULONGLONG comm
     if (ok && result->hr==S_OK && result->state==3) *output=host_shared->captured_context;
     return ok;
 }
+// A timed-out edit remains fatal. Only passive observer retirement is recoverable.
+extern "C" __declspec(dllexport) BOOL WINAPI CanRestartProbe() {
+    return !host_mapping && !host_poisoned;
+}
 extern "C" __declspec(dllexport) BOOL WINAPI StopProbe() {
     if (!host_shared) return TRUE;
     InterlockedExchange(&host_shared->stop,1);
@@ -1030,7 +1057,6 @@ extern "C" __declspec(dllexport) BOOL WINAPI StopProbe() {
     ULONGLONG deadline=GetTickCount64()+1500;
     while (host_shared->attached && WaitForSingleObject(host_thread,0)==WAIT_TIMEOUT && GetTickCount64()<deadline) Sleep(10);
     BOOL clean=host_shared->attached==0 || WaitForSingleObject(host_thread,0)==WAIT_OBJECT_0;
-    if (!clean) host_poisoned=true;
     if (host_hook) UnhookWindowsHookEx(host_hook);
     host_hook=nullptr;
     UnmapViewOfFile(host_shared); CloseHandle(host_mapping); host_shared=nullptr; host_mapping=nullptr;

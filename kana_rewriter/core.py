@@ -46,12 +46,15 @@ class Config:
     completion_business: bool = False
     completion_context_chars: int | None = None
     completion_threads: int = 0
+    completion_adaptive_context: bool = False
 
     @property
     def prediction_chars(self):
         return self.context_chars if self.completion_context_chars is None else self.completion_context_chars
 
     def __post_init__(self):
+        if type(self.completion_adaptive_context) is not bool:
+            raise ValueError("completion_adaptive_contextは真偽値です")
         if type(self.prediction_chars) is not int or not 0 <= self.prediction_chars <= 1000:
             raise ValueError("completion_context_charsは0〜1000の整数です")
         if not isinstance(self.completion_business, bool):

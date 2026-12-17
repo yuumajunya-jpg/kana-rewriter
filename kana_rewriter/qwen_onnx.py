@@ -56,7 +56,20 @@ class QwenOnnx:
         feed = dict(x=unpack_rows(self.emb[ids]), cos=self.cos[offset:end],
                     sin=self.sin[offset:end], mask=self.mask[offset:end, :end])
         feed.update(zip(self.keys, state, strict=True))
-        logits, *state = self.session.run(None, feed)
+        if hasattr(cancel, 'run_options'):
+            options = ort.RunOptions()
+            options.log_severity_level = 4  # Expected cancellations otherwise log as errors.
+            cancel.run_options = options
+            try:
+                check_cancelled(cancel)
+                logits, *state = self.session.run(None, feed, options)
+            except Exception:
+                check_cancelled(cancel)
+                raise
+            finally:
+                cancel.run_options = None
+        else:
+            logits, *state = self.session.run(None, feed)
         check_cancelled(cancel)
         return logits[0], state
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 import threading
 
-from .tsf import Packet
+from .tsf import Packet, stop_subscription
 from .notifications import NotificationPump
 
 logger = logging.getLogger(__name__)
@@ -123,6 +123,7 @@ class NativeEditProbe:
                 raise C.WinError(C.get_last_error())
             self.started = True
             self.caret_event = None
+            self.last_candidate = self.choice_event = None
             self.subscription = time.monotonic_ns()
             if self.watch_chars and not self.dll.WatchCaret(self.watch_chars):
                 self.close()
@@ -261,7 +262,7 @@ class NativeEditProbe:
                 return True
             self.started = False
             self.choice_ready.notify_all()
-            return bool(self.dll.StopProbe())
+            return stop_subscription(self.dll)
 
 
 class RestartRequired(RuntimeError):

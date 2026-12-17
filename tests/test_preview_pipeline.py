@@ -172,6 +172,37 @@ class PreviewPipelineTests(unittest.TestCase):
         self.assertEqual([frame[1].target for frame in frames], ['さん', 'さんぽ'])
         self.assertEqual(snapshot.call_count, 2)
 
+    def test_detached_or_unacknowledged_preview_reconnects_on_same_target(self):
+        import threading
+        from kana_rewriter.preview import _read_snapshots
+        from kana_rewriter.commit_state import Focus
+        focus = Focus((1, 2, 3), (10,), 4)
+        edit = dict(kind=3, pid=3, hwnd=2, active=1, text='つぎ', position_valid=1,
+                    left=10, right=30, top=10, bottom=30)
+        for initial in ([], [dict(kind=7, pid=3, hwnd=2)]):
+            with self.subTest(initial=initial):
+                old, new = Mock(), Mock()
+                for probe in (old, new):
+                    probe.start.return_value = probe
+                    probe.close.return_value = True
+                    probe.dropped.return_value = 0
+                old.drain.return_value = initial
+                new.drain.return_value = [edit]
+                clock = [0]
+                def wait(_):
+                    clock[0] += 4
+                    return new.drain.called or clock[0] > 16
+                output = {'lock': threading.Lock()}
+                with patch('pathlib.Path.read_text', return_value='{"dll":"preview.dll"}'), \
+                        patch('kana_rewriter.preview.time.monotonic', side_effect=lambda: clock[0]), \
+                        patch('kana_rewriter.preview.PreviewProbe', side_effect=[old, new]), \
+                        self.assertLogs('kana_rewriter.preview', level='WARNING'):
+                    _read_snapshots(Config(), output, Mock(wait=wait),
+                                    reader_factory=lambda: Mock(read=lambda: focus),
+                                    identity=lambda: focus.target)
+                old.close.assert_called_once()
+                self.assertEqual(output['value'][1][1].target, 'つぎ')
+
     def test_notification_failure_clears_preview_and_reconnects(self):
         from kana_rewriter.preview import _read_snapshots
         from kana_rewriter.commit_state import Focus

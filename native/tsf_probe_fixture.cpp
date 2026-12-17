@@ -380,9 +380,9 @@ int main() {
                 if (store->sink) store->sink->OnLayoutChange(TS_LC_CHANGE,0);
                 std::cout<<"RESULT 0 0"<<std::endl;
             }
-            else if (operation=="stall") {
+            else if (operation=="stall" || operation=="stallstop") {
                 std::cout<<"RESULT 0 0"<<std::endl;
-                Sleep(200); // test-only blocked target, never an editor delay
+                Sleep(operation=="stallstop" ? 2200 : 200); // exceed StopProbe's 1500ms deadline
             }
             else {
                 ComPtr<Session> session; session.Attach(new Session());

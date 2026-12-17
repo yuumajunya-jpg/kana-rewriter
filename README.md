@@ -10,7 +10,7 @@ Windows 配布版は zenz でかな漢字変換を行い、Qwen3.5-0.8B-Base の
 
 [導入と操作](docs/QWEN_WINDOWS.md) ／ [モデルとライセンス](docs/QWEN_MODELS.md) ／ [旧 LFM 版](docs/LFM_WINDOWS.md)
 
-ソースから同じモデルを使う場合は、配布版の models/qwen の中身を build/q08 に置きます。models/onnx/zenz.onnx と build 内の tsf-edit-probe、tsf-preview も対応する場所にコピーします。依存パッケージは requirements-onnx.txt を使用し、`python -m kana_rewriter --config config.qwen-onnx.toml` で起動します。
+ソースから同じモデルを使う場合は、配布版の models/qwen の中身を build/q08 に置きます。models/onnx/zenz.onnx と build 内の tsf-edit-probe、tsf-preview も対応する場所にコピーします。依存パッケージは requirements-onnx.txt を使用し、`python -m kana_rewriter --config config.qwen-fast.toml` で起動します。
 
 ## ソースから旧 rinna ONNX 版を起動する
 

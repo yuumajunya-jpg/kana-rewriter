@@ -57,7 +57,7 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "site-packages")
         shutil.copytree(ROOT / "kana_rewriter", bundle / "kana_rewriter", ignore=ignore)
         if qwen:
-            config = (ROOT / "config.qwen-onnx.toml").read_text("utf8")
+            config = (ROOT / "config.qwen-fast.toml").read_text("utf8")
             (bundle / "config.toml").write_text(config.replace("build/q08/", "models/qwen/"), "utf8")
             for src, dest in [("QWEN_WINDOWS.md", "README.md"), ("QWEN_MODELS.md", "MODEL_LICENSES.md"),
                               ("QWEN_LICENSE.txt", "QWEN_LICENSE.txt")]:

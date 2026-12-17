@@ -371,6 +371,36 @@ class NativeEditTests(unittest.TestCase):
         user.SendMessageTimeoutW(fixture.hwnd, 0x000D, len(buffer), C.addressof(buffer), 3, 1000, C.byref(C.c_size_t()))
         return buffer.value
 
+    def test_late_detach_after_edit_allows_new_subscription(self):
+        from kana_rewriter.preview import PreviewProbe
+        import json
+        directory = EditFixture.executable.parents[1] / 'tsf-preview'
+        dll = directory / json.loads((directory / 'latest.json').read_text('utf-8-sig'))['dll']
+        for factory in (NativeEditProbe, lambda tid: PreviewProbe(tid, str(dll))):
+            with self.subTest(factory=factory), EditFixture() as first, EditFixture() as second:
+                old = factory(first.tid).start()
+                try:
+                    self.events(old, lambda es: any(e['kind'] == 2 for e in es))
+                    event = self.candidate(first, old)
+                    if isinstance(old, NativeEditProbe):
+                        self.assertTrue(old.replace(event, 'さんぽ', '散歩')['success'])
+                    first.command('stallstop')
+                    with self.assertLogs('kana_rewriter.tsf', level='WARNING'):
+                        self.assertTrue(old.close())
+                finally:
+                    old.close()
+                new = factory(second.tid).start()
+                try:
+                    self.events(new, lambda es: any(e['kind'] == 2 for e in es))
+                    first.command('reset')  # let the old thread process its queued detach
+                    self.assertFalse(any(e['pid'] == first.pid for e in new.drain()))
+                    event = self.candidate(second, new)
+                    self.assertEqual(event['pid'], second.pid)
+                    if isinstance(new, NativeEditProbe):
+                        self.assertTrue(new.replace(event, 'さんぽ', '散歩')['success'])
+                finally:
+                    self.assertTrue(new.close())
+
     def test_direct_tsf_set_text_and_no_replay(self):
         with EditFixture() as fixture:
             probe = NativeEditProbe(fixture.tid).start()

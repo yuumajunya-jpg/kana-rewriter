@@ -333,6 +333,42 @@ def separate_punctuation(parts):
     return parts
 
 
+class PromptWindow:
+    """Keep a stable start for 24–32 characters of consecutive caret text."""
+    def __init__(self):
+        self.previous = ''
+        self.field = None
+
+    def select(self, field, text):
+        previous = self.previous if field == self.field else ''
+        self.field = field
+        tail = text[-32:]
+        result = tail[-24:]
+        if len(previous) >= 24 and tail.endswith(previous):
+            result = previous
+        elif len(previous) >= 24:
+            # Extend the old prompt, or back up within it. Never reuse text
+            # without checking that it is a suffix of the actual input.
+            for n in range(min(len(tail), 32), 23, -1):
+                candidate = tail[-n:]
+                if candidate.startswith(previous) or previous.startswith(candidate):
+                    result = candidate
+                    break
+        self.previous = result
+        return result
+
+
+class PredictionCancel(threading.Event):
+    """A single request owns its run options, never the next request's."""
+    run_options = None
+
+    def set(self):
+        super().set()
+        options = self.run_options
+        if options is not None:
+            options.terminate = True
+
+
 class Predictions:
     """One running request and one replaceable slot. Only the UI thread calls update."""
     def __init__(self, path, wake, factory=Rinna, max_chars=16, *, split_punctuation=False):
@@ -341,7 +377,7 @@ class Predictions:
         self.key = self.pending = None
         self.result = ()
         self.recent = RecentResults()
-        self.cancel = threading.Event()
+        self.cancel = PredictionCancel()
         self.condition = threading.Condition()
         self.closed = False
         self.wake = wake
@@ -353,7 +389,7 @@ class Predictions:
         with self.condition:
             if key != self.key:
                 self.cancel.set()
-                self.cancel = threading.Event()
+                self.cancel = PredictionCancel()
                 cache_key = (prompt, context) if context else prompt
                 cached = self.recent.get(cache_key) if key is not None else None
                 self.key, self.result = key, cached or ()

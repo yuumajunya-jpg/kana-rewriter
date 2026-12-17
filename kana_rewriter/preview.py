@@ -87,6 +87,7 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
     retry_at = 0
     stream = PreviewStream()
     composition_tick = None
+    attach_deadline = None
     def publish(snapshot):
         with output['lock']:
             changed = snapshot != output.get('value', (0, None))[1]
@@ -161,6 +162,7 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
                     native = PreviewProbe(current.tid, str(dll))
                     try:
                         probe = native.start()
+                        attach_deadline = time.monotonic() + 3
                     except OSError:
                         rejected_target, retry_at = candidate, time.monotonic() + 1
                         log.debug('プレビューのTSF監視を開始できません', exc_info=True)
@@ -173,9 +175,17 @@ def _read_snapshots(config, output, stop, reader_factory=PreviewFocusReader, ide
                         continue
             if current and probe:
                 try:
+                    if any(e['kind'] == 7 for e in events):
+                        raise RuntimeError('入力先がプレビューのTSF監視を終了しました')
+                    if events:
+                        attach_deadline = None
+                    if attach_deadline is not None and time.monotonic() >= attach_deadline:
+                        raise RuntimeError('プレビューのTSF監視開始がタイムアウトしました')
                     if probe.dropped():
                         raise RuntimeError('プレビューのTSF通知が欠落しました')
                 except (OSError, RuntimeError):
+                    if not events or any(e['kind'] == 7 for e in events):
+                        rejected_target, retry_at = (current.target, current.tid), time.monotonic() + 1
                     recover_probe()
                     continue
                 for event in events:
@@ -235,6 +245,7 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
     gate = display.gate
     render_failed = False
     predictions = None
+    prompt_window = None
     shown = None
     accepted = None
     idle = None
@@ -317,7 +328,8 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
                         and now - idle_received < 0.5 and now - timestamp < 0.5
                         and window.user.GetForegroundWindow() == idle.target[0]):
                     left = left_context(idle.left, config.prediction_chars)
-                    parts = predictions.update(idle.key, left)
+                    prompt = prompt_window.select((idle.target, idle.tid), left) if prompt_window else left
+                    parts = predictions.update(idle.key, prompt)
                 elif (snapshot and snapshot[6] and accepted != gate.generation
                         and gate.accepts(display.completed)
                         and snapshot[1].render(snapshot[1].target) == display.reading):
@@ -325,6 +337,8 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
                     before = region.left.removesuffix(region.display_prefix)
                     left = left_context(before, config.prediction_chars)
                     prompt = left + display.result
+                    if prompt_window:
+                        prompt = prompt_window.select(snapshot[5][:2], prompt)
                     if config.completion_context_kv and config.completion_onnx_path:
                         parts = predictions.update(gate.generation, prompt, context=left)
                     else:
@@ -370,7 +384,9 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
     shared['wake'] = window.request_poll
     if getattr(config, 'completion_model_path', ''):
         from functools import partial
-        from .completion import Predictions, load_predictor
+        from .completion import Predictions, PromptWindow, load_predictor
+        if config.completion_adaptive_context and config.completion_model_path.lower().endswith('.onnx'):
+            prompt_window = PromptWindow()
         window.choose = choose
         predictions = Predictions(config.completion_model_path, window.request_poll,
                                   partial(load_predictor, config),

@@ -47,14 +47,16 @@ Shared* host_shared;
 HHOOK host_hook;
 DWORD host_tid;
 HANDLE host_thread;
-bool host_poisoned=false;
+// A slow TSF thread can retain its mapping after the host stops watching.
+// Never clear or reuse that mailbox, even when returning to the same HWND.
+static ULONGLONG host_session=0;
 
 #ifdef KANA_LIVE_PREVIEW
-std::wstring mapping_name(DWORD pid) { return L"Local\\kana-tsf-preview-" + std::to_wstring(pid); }
-UINT message_id() { return RegisterWindowMessageW(L"kana-tsf-preview-control-v1"); }
+std::wstring mapping_name(DWORD pid, ULONGLONG session) { return L"Local\\kana-tsf-preview-" + std::to_wstring(pid) + L"-" + std::to_wstring(session); }
+UINT message_id() { return RegisterWindowMessageW(L"kana-tsf-preview-control-v2"); }
 #else
-std::wstring mapping_name(DWORD pid) { return L"Local\\kana-tsf-probe-" + std::to_wstring(pid); }
-UINT message_id() { return RegisterWindowMessageW(L"kana-tsf-probe-control-v1"); }
+std::wstring mapping_name(DWORD pid, ULONGLONG session) { return L"Local\\kana-tsf-probe-" + std::to_wstring(pid) + L"-" + std::to_wstring(session); }
+UINT message_id() { return RegisterWindowMessageW(L"kana-tsf-probe-control-v2"); }
 #endif
 
 class Observer;
@@ -169,9 +171,9 @@ public:
         emit(Context,hr);
     }
     void refresh_focus() { ComPtr<ITfDocumentMgr> doc; if (!stopping() && manager && SUCCEEDED(manager->GetFocus(&doc))) focus(doc.Get()); }
-    HRESULT init(DWORD pid) {
+    HRESULT init(DWORD pid, ULONGLONG session) {
         owner=OpenProcess(SYNCHRONIZE,FALSE,pid);
-        mapping=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,mapping_name(pid).c_str());
+        mapping=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,mapping_name(pid,session).c_str());
         if (!owner || !mapping) return HRESULT_FROM_WIN32(GetLastError());
         shared=static_cast<Shared*>(MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(Shared)));
         if (!shared) return HRESULT_FROM_WIN32(GetLastError());
@@ -201,6 +203,7 @@ public:
     }
     void detach() {
         bool clean=!failed;
+        failed=true;  // Ignore reentrant and late sink calls during/after retirement.
         clean=SUCCEEDED(clear_context()) && clean;
         if (manager_source && manager_cookie!=TF_INVALID_COOKIE)
             clean=SUCCEEDED(manager_source->UnadviseSink(manager_cookie)) && clean;
@@ -433,7 +436,7 @@ LRESULT CALLBACK ProbeHook(int code,WPARAM wparam,LPARAM lparam) {
             try {
                 state=new Observer();
                 HRESULT hr;
-                { Observer::Busy guard(state->busy); hr=state->init(static_cast<DWORD>(msg->wParam)); }
+                { Observer::Busy guard(state->busy); hr=state->init(static_cast<DWORD>(msg->wParam),msg->lParam); }
                 if (SUCCEEDED(hr)) observer=state;
                 else { { Observer::Busy guard(state->busy); state->detach(); } state->Release(); }
             } catch (...) {
@@ -453,17 +456,18 @@ extern "C" __declspec(dllexport) DWORD WINAPI ProbeProtocolVersion() {
 #endif
 }
 extern "C" __declspec(dllexport) BOOL WINAPI StartProbe(DWORD tid) {
-    if (!tid || host_poisoned) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tid) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     if (host_mapping) { SetLastError(ERROR_ALREADY_EXISTS); return FALSE; }
+    ULONGLONG session=++host_session;
     host_thread=OpenThread(SYNCHRONIZE,FALSE,tid);
     if (!host_thread) return FALSE;
-    host_mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Shared),mapping_name(GetCurrentProcessId()).c_str());
+    host_mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Shared),mapping_name(GetCurrentProcessId(),session).c_str());
     if (!host_mapping) { CloseHandle(host_thread); host_thread=nullptr; return FALSE; }
     host_shared=static_cast<Shared*>(MapViewOfFile(host_mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(Shared)));
     if (!host_shared) { CloseHandle(host_mapping); host_mapping=nullptr; CloseHandle(host_thread); host_thread=nullptr; return FALSE; }
     ZeroMemory(host_shared,sizeof(Shared)); host_tid=tid;
     host_hook=SetWindowsHookExW(WH_GETMESSAGE,ProbeHook,module_handle,tid);
-    if (!host_hook || !PostThreadMessageW(tid,message_id(),GetCurrentProcessId(),0)) {
+    if (!host_hook || !PostThreadMessageW(tid,message_id(),GetCurrentProcessId(),static_cast<LPARAM>(session))) {
         DWORD error=GetLastError(); if (host_hook) UnhookWindowsHookEx(host_hook);
         UnmapViewOfFile(host_shared); CloseHandle(host_mapping); host_shared=nullptr; host_mapping=nullptr;
         CloseHandle(host_thread); host_thread=nullptr;
@@ -482,6 +486,10 @@ extern "C" __declspec(dllexport) BOOL WINAPI PollProbe(Packet* packet) {
 extern "C" __declspec(dllexport) DWORD WINAPI DroppedProbe() {
     return host_shared?static_cast<DWORD>(InterlockedCompareExchange(&host_shared->dropped,0,0)):0;
 }
+// A timed-out edit remains fatal. Only passive observer retirement is recoverable.
+extern "C" __declspec(dllexport) BOOL WINAPI CanRestartProbe() {
+    return !host_mapping;
+}
 extern "C" __declspec(dllexport) BOOL WINAPI StopProbe() {
     if (!host_shared) return TRUE;
     InterlockedExchange(&host_shared->stop,1);
@@ -489,7 +497,6 @@ extern "C" __declspec(dllexport) BOOL WINAPI StopProbe() {
     ULONGLONG deadline=GetTickCount64()+1500;
     while (host_shared->attached && WaitForSingleObject(host_thread,0)==WAIT_TIMEOUT && GetTickCount64()<deadline) Sleep(10);
     BOOL clean=host_shared->attached==0 || WaitForSingleObject(host_thread,0)==WAIT_OBJECT_0;
-    if (!clean) host_poisoned=true;
     if (host_hook) UnhookWindowsHookEx(host_hook);
     host_hook=nullptr;
     UnmapViewOfFile(host_shared); CloseHandle(host_mapping); host_shared=nullptr; host_mapping=nullptr;

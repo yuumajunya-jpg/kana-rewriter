@@ -458,7 +458,7 @@ class WatcherTests(unittest.TestCase):
         self.check_reconnection('overflow')
 
     def test_transport_error_invalidates_old_edit_and_accepts_next_input(self):
-        for operation in ('drain', 'dropped'):
+        for operation in ('drain', 'dropped', 'detached'):
             with self.subTest(operation=operation):
                 self.check_reconnection(operation)
 
@@ -469,10 +469,13 @@ class WatcherTests(unittest.TestCase):
         new_probe.start.return_value = new_probe
         old_probe.close.return_value = new_probe.close.return_value = True
         old_probe.dropped.return_value = 7
-        if failure != 'overflow':
+        if failure not in ('overflow', 'detached'):
             getattr(old_probe, failure).side_effect = RuntimeError('transport')
         new_probe.dropped.return_value = 0
         old_probe.drain.return_value = [event(4, text='欠落したバッチ')]
+        if failure == 'detached':
+            old_probe.dropped.return_value = 0
+            old_probe.drain.return_value.append(event(7))
         new_probe.drain.side_effect = [
             [event(1), event(2, tick=130), event(4, tick=155, composition_tick=110, text='ふるいにゅうりょく'),
              event(4, tick=155, composition_tick=150, text='あたらしいにゅうりょく')], []]

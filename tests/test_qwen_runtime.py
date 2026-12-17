@@ -22,6 +22,14 @@ class QwenRuntimeTests(unittest.TestCase):
             for i in range(3):
                 np.testing.assert_array_equal(result[i], -16 * (i + 1))
 
+    def test_fast_configuration(self):
+        cfg = Config.load('config.qwen-fast.toml')
+        self.assertTrue(cfg.completion_adaptive_context)
+        self.assertTrue(cfg.auto_replace_on_ime_commit)
+        self.assertTrue(cfg.completion_context_kv)
+        self.assertEqual(cfg.completion_min_probability, 0.15)
+        self.assertTrue(cfg.completion_model_path.endswith('model.onnx'))
+
     def test_configuration(self):
         cfg = Config.load('config.qwen-onnx.toml')
         self.assertTrue(cfg.completion_model_path.endswith('model.onnx'))

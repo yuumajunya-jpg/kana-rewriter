@@ -3,6 +3,7 @@ import ctypes as C
 from ctypes import wintypes as W
 from pathlib import Path
 import sys
+import logging
 
 from .text import reading_spans, is_hiragana, is_kanji, is_katakana
 from .notifications import NotificationPump
@@ -13,6 +14,18 @@ INPUT_EVENTS = frozenset((2, 3, 4, 5, 6, 7, 8, 9))
 COMMIT_MAX_AGE_MS = 1500
 PROTOCOL_VERSION = 3
 MODIFIER_CTRL = 1
+
+
+def stop_subscription(dll):
+    """Allow a retry only if the DLL has isolated all retired state."""
+    if dll.StopProbe():
+        return True
+    restart = getattr(dll, 'CanRestartProbe', None)
+    if restart is None or restart() != 1:
+        return False
+    logging.getLogger(__name__).warning(
+        'TSF監視の解除応答がないため古い通知を破棄し、入力先を再確認します')
+    return True
 
 
 class Packet(C.Structure):
@@ -77,7 +90,7 @@ class NativeProbe:
             self.pump = None
         if self.started:
             self.started = False
-            return bool(self.dll.StopProbe())
+            return stop_subscription(self.dll)
         return True
 
 
