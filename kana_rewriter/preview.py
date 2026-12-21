@@ -385,8 +385,7 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
     if getattr(config, 'completion_model_path', ''):
         from functools import partial
         from .completion import Predictions, PromptWindow, load_predictor
-        if config.completion_adaptive_context and config.completion_model_path.lower().endswith('.onnx'):
-            prompt_window = PromptWindow()
+        prompt_window = PromptWindow.for_config(config)
         window.choose = choose
         predictions = Predictions(config.completion_model_path, window.request_poll,
                                   partial(load_predictor, config),

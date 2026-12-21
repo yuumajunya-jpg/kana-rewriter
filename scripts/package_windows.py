@@ -29,7 +29,9 @@ def tsf_artifact(directory, source, build_script):
     return manifest, dll, dll_name
 
 
-def package(output, model, model_format=None, model_name=None, *, onnx=False, bundle_models=False, lfm=False, qwen=False):
+def package(output, model, model_format=None, model_name=None, *, onnx=False, bundle_models=False, lfm=False, qwen=False, office=False):
+    if office and (model or model_format or model_name or onnx or bundle_models or lfm or qwen):
+        raise ValueError("Use --office alone")
     if qwen and (model or model_format or model_name or onnx or bundle_models or lfm):
         raise ValueError("Use --qwen alone")
     if lfm and (model or model_format or model_name or onnx or bundle_models):
@@ -56,7 +58,19 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
         bundle = Path(temporary) / "kana-rewriter"
         ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "site-packages")
         shutil.copytree(ROOT / "kana_rewriter", bundle / "kana_rewriter", ignore=ignore)
-        if qwen:
+        if office:
+            for src, dest in [
+                ("config.mini-office.toml", "config.toml"),
+                ("docs/OFFICE_WINDOWS.md", "README.md"),
+                ("docs/OFFICE_MODELS.md", "MODEL_LICENSES.md"),
+                ("docs/APACHE-2.0.txt", "APACHE-2.0.txt"),
+                ("scripts/check_mini_office.py", "check_mini_office.py"),
+                ("setup-office.cmd", "setup-office.cmd"),
+                ("requirements-onnx.txt", "requirements-onnx.txt"),
+            ]:
+                shutil.copy2(ROOT / src, bundle / dest)
+            shutil.copy2(ROOT / "build/wheels/llama_cpp_python-0.3.36-py3-none-win_amd64.whl", bundle)
+        elif qwen:
             config = (ROOT / "config.qwen-fast.toml").read_text("utf8")
             (bundle / "config.toml").write_text(config.replace("build/q08/", "models/qwen/"), "utf8")
             for src, dest in [("QWEN_WINDOWS.md", "README.md"), ("QWEN_MODELS.md", "MODEL_LICENSES.md"),
@@ -89,7 +103,13 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
             shutil.copy2(dll, target / dll_name)
             shutil.copy2(manifest, target / "latest.json")
         (bundle / "models").mkdir()
-        if qwen:
+        if office:
+            for name in ("onnx/zenz.onnx", "minicpm5-ja/tokenizer.json",
+                         "minicpm5-ja-q4.gguf", "mini-office.gguf"):
+                target = bundle / "models" / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / "models" / name, target)
+        elif qwen:
             (bundle / "models/onnx").mkdir()
             shutil.copy2(ROOT / "models/onnx/zenz.onnx", bundle / "models/onnx")
             target = bundle / "models/qwen"
@@ -148,17 +168,21 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
                             f"ctypes.WinDLL({str(packaged_dll)!r})"], check=True, cwd=bundle, timeout=60)
         subprocess.run([sys.executable, "-I", str(bundle / "launch.py"), "--help"],
                        check=True, cwd=bundle, stdout=subprocess.DEVNULL, timeout=30)
+        def digest(file):
+            with file.open("rb") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
+
         hashes = {str(file.relative_to(bundle)).replace("\\", "/"):
-                  hashlib.sha256(file.read_bytes()).hexdigest()
+                  digest(file)
                   for file in bundle.rglob("*") if file.is_file() and "__pycache__" not in file.parts}
         (bundle / "bundle-manifest.json").write_text(json.dumps({
-            "requires_python": "3.12 (64-bit)" if onnx or lfm or qwen else ">=3.11 (64-bit)", "architecture": "win_amd64",
+            "requires_python": "3.12 (64-bit)" if onnx or lfm or qwen or office else ">=3.11 (64-bit)", "architecture": "win_amd64",
             "sha256": hashes}, indent=2), encoding="utf-8")
         output.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
             for file in bundle.rglob("*"):
                 if file.is_file() and "__pycache__" not in file.parts:
-                    mode = zipfile.ZIP_STORED if file.suffix in (".bin", ".q6") else zipfile.ZIP_DEFLATED
+                    mode = zipfile.ZIP_STORED if file.suffix in (".bin", ".q6", ".gguf") else zipfile.ZIP_DEFLATED
                     archive.write(file, file.relative_to(bundle.parent), compress_type=mode)
     print(output)
 
@@ -173,6 +197,7 @@ if __name__ == "__main__":
     parser.add_argument("--bundle-models", action="store_true", help="Include the prepared ONNX models")
     parser.add_argument("--lfm", action="store_true", help="Package zenz and the June LFM adapter")
     parser.add_argument("--qwen", action="store_true", help="Bundle Qwen ONNX and zenz")
+    parser.add_argument("--office", action="store_true", help="Bundle MiniCPM5, office adapter and zenz")
     args = parser.parse_args()
     package(args.output.resolve(), args.model.resolve() if args.model else None,
-            args.model_format, args.model_name, onnx=args.onnx, bundle_models=args.bundle_models, lfm=args.lfm, qwen=args.qwen)
+            args.model_format, args.model_name, onnx=args.onnx, bundle_models=args.bundle_models, lfm=args.lfm, qwen=args.qwen, office=args.office)

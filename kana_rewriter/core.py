@@ -43,6 +43,7 @@ class Config:
     zenz_kv: str = "off"
     completion_split_punctuation: bool = False
     completion_lora_path: str = ""
+    completion_minicpm_tokenizer: str = ""
     completion_business: bool = False
     completion_context_chars: int | None = None
     completion_threads: int = 0
@@ -53,6 +54,8 @@ class Config:
         return self.context_chars if self.completion_context_chars is None else self.completion_context_chars
 
     def __post_init__(self):
+        if not isinstance(self.completion_minicpm_tokenizer, str):
+            raise ValueError("completion_minicpm_tokenizer は tokenizer.json のパスです")
         if type(self.completion_adaptive_context) is not bool:
             raise ValueError("completion_adaptive_contextは真偽値です")
         if type(self.prediction_chars) is not int or not 0 <= self.prediction_chars <= 1000:
@@ -140,6 +143,8 @@ class Config:
             values['completion_onnx_path'] = str(file.parent / values['completion_onnx_path'])
         if values.get('completion_lora_path') and isinstance(values['completion_lora_path'], str):
             values['completion_lora_path'] = str(file.parent / values['completion_lora_path'])
+        if values.get('completion_minicpm_tokenizer') and isinstance(values['completion_minicpm_tokenizer'], str):
+            values['completion_minicpm_tokenizer'] = str(file.parent / values['completion_minicpm_tokenizer'])
         if values.get('tsf_edit_path'):
             edit_path = Path(values['tsf_edit_path'])
             if not edit_path.is_absolute():

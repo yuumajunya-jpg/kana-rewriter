@@ -128,6 +128,9 @@ def load_predictor(cfg, path=None):
         from .qwen_onnx import QwenOnnx
         return QwenOnnx(path, cfg)
     if path.lower().endswith('.gguf'):
+        if getattr(cfg, 'completion_minicpm_tokenizer', ''):
+            from .minicpm import MiniCPM
+            return MiniCPM(path, cfg)
         from .gguf_completion import GgufCompletion
         return GgufCompletion(path, cfg)
     return Rinna(path, cfg.completion_threads or cfg.inference_threads, cfg.completion_onnx_path,
@@ -334,22 +337,36 @@ def separate_punctuation(parts):
 
 
 class PromptWindow:
-    """Keep a stable start for 24–32 characters of consecutive caret text."""
-    def __init__(self):
+    """Keep the start of a growing suffix stable until it reaches the limit."""
+    def __init__(self, initial=24, maximum=32):
+        if not 0 < initial <= maximum:
+            raise ValueError("Invalid prompt window")
+        self.initial = initial
+        self.maximum = maximum
         self.previous = ''
         self.field = None
+
+    @classmethod
+    def for_config(cls, cfg):
+        if not cfg.completion_adaptive_context:
+            return None
+        if cfg.completion_model_path.lower().endswith('.onnx'):
+            return cls()
+        if getattr(cfg, 'completion_minicpm_tokenizer', '') and cfg.prediction_chars:
+            return cls(max(1, cfg.prediction_chars // 2), cfg.prediction_chars)
+        return None
 
     def select(self, field, text):
         previous = self.previous if field == self.field else ''
         self.field = field
-        tail = text[-32:]
-        result = tail[-24:]
-        if len(previous) >= 24 and tail.endswith(previous):
+        tail = text[-self.maximum:]
+        result = tail[-self.initial:]
+        if len(previous) >= self.initial and tail.endswith(previous):
             result = previous
-        elif len(previous) >= 24:
+        elif len(previous) >= self.initial:
             # Extend the old prompt, or back up within it. Never reuse text
             # without checking that it is a suffix of the actual input.
-            for n in range(min(len(tail), 32), 23, -1):
+            for n in range(len(tail), self.initial - 1, -1):
                 candidate = tail[-n:]
                 if candidate.startswith(previous) or previous.startswith(candidate):
                     result = candidate

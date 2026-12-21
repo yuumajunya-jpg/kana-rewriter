@@ -1,0 +1,22 @@
+# かな漢字変換はzenz。入力の続きはMiniCPM5日本語版 + 業務混合LoRA。
+model_format = "zenz_v3_2"
+model_path = "models/onnx/zenz.onnx"
+context_chars = 32
+zenz_kv = "context"
+inference_threads = 2
+preview_enabled = true
+auto_replace_on_ime_commit = true
+hotkey_line = "Ctrl+Enter"
+hotkey_selection = "Ctrl+Shift+Enter"
+hotkey_quit = ""
+
+completion_model_path = "models/minicpm5-ja-q4.gguf"
+completion_minicpm_tokenizer = "models/minicpm5-ja/tokenizer.json"
+completion_lora_path = "models/mini-office.gguf"
+completion_context_chars = 128
+completion_adaptive_context = true
+completion_context_kv = true
+completion_max_chars = 24
+completion_threads = 4
+completion_min_probability = 0.0
+completion_split_punctuation = true
