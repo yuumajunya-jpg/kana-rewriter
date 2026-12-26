@@ -1,0 +1,15 @@
+# Windows x64 ONNX 版。パスはこのファイルからの相対パス。
+model_format = "zenz_v3_2"
+model_path = "models/onnx/zenz.onnx"
+completion_model_path = "models/onnx-small"
+completion_onnx_path = "models/onnx-small/rinna.onnx"
+context_chars = 32
+zenz_kv = "context"
+completion_context_kv = true
+inference_threads = 2
+
+preview_enabled = true
+auto_replace_on_ime_commit = false
+hotkey_line = "Ctrl+Enter"
+hotkey_selection = "Ctrl+Shift+Enter"
+hotkey_quit = ""

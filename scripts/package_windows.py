@@ -75,28 +75,28 @@ def package(output, model, model_format=None, model_name=None, *, onnx=False, bu
             (bundle / "config.toml").write_text(config.replace("build/q08/", "models/qwen/"), "utf8")
             for src, dest in [("QWEN_WINDOWS.md", "README.md"), ("QWEN_MODELS.md", "MODEL_LICENSES.md"),
                               ("QWEN_LICENSE.txt", "QWEN_LICENSE.txt")]:
-                shutil.copy2(ROOT / "docs" / src, bundle / dest)
+                shutil.copy2(ROOT / "docs" / "legacy" / src, bundle / dest)
             for name in ("requirements-onnx.txt", "setup-onnx.cmd"):
                 shutil.copy2(ROOT / name, bundle / name)
         elif lfm:
             for src, dest in [
-                ("config.lfm.toml", "config.toml"), ("docs/LFM_WINDOWS.md", "README.md"),
-                ("docs/LFM_LICENSES.md", "MODEL_LICENSES.md"),
-                ("docs/LIQUID_LICENSE.txt", "LIQUID_LICENSE.txt"),
+                ("config.lfm.toml", "config.toml"), ("docs/legacy/LFM_WINDOWS.md", "README.md"),
+                ("docs/legacy/LFM_LICENSES.md", "MODEL_LICENSES.md"),
+                ("docs/legacy/LIQUID_LICENSE.txt", "LIQUID_LICENSE.txt"),
                 ("setup-lfm.cmd", "setup-lfm.cmd"), ("requirements-onnx.txt", "requirements-onnx.txt"),
             ]:
                 shutil.copy2(ROOT / src, bundle / dest)
             shutil.copy2(ROOT / "build/wheels/llama_cpp_python-0.3.36-py3-none-win_amd64.whl", bundle)
         elif onnx:
             shutil.copy2(ROOT / "config.onnx.toml", bundle / "config.toml")
-            shutil.copy2(ROOT / "docs/ONNX_WINDOWS.md", bundle / "README.md")
-            shutil.copy2(ROOT / "docs/ONNX_LICENSES.md", bundle / "MODEL_LICENSES.md")
+            shutil.copy2(ROOT / "docs/legacy/ONNX_WINDOWS.md", bundle / "README.md")
+            shutil.copy2(ROOT / "docs/legacy/ONNX_LICENSES.md", bundle / "MODEL_LICENSES.md")
             for name in ("requirements-onnx.txt", "setup-onnx.cmd"):
                 shutil.copy2(ROOT / name, bundle / name)
         else:
             shutil.copy2(ROOT / "config.example.toml", bundle / "config.toml")
-            shutil.copy2(ROOT / "docs/WINDOWS_DISTRIBUTION.md", bundle / "README.md")
-            shutil.copy2(ROOT / "docs/MODEL_LICENSES.md", bundle / "MODEL_LICENSES.md")
+            shutil.copy2(ROOT / "docs/legacy/WINDOWS_DISTRIBUTION.md", bundle / "README.md")
+            shutil.copy2(ROOT / "docs/legacy/MODEL_LICENSES.md", bundle / "MODEL_LICENSES.md")
         for manifest, dll, dll_name in artifacts:
             target = bundle / "build" / manifest.parent.name
             target.mkdir(parents=True)

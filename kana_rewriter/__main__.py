@@ -170,7 +170,7 @@ def run_windows(converter, config, debug=False, timings=False, preview=False):
     pool = ThreadPoolExecutor(max_workers=1)
     pending = None
     live_preview = None
-    completion = preview and bool(config.completion_model_path)
+    completion = preview and config.completion_active
     choice_id = 0
     from .direct import Desktop
     desktop = Desktop(config, debug=debug, timings=timings)

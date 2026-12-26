@@ -1,4 +1,4 @@
-"""Export local rinna or zenz xSmall GPT-2 weights for ONNX Runtime CPU."""
+"""Export local rinna (xSmall/Small) or zenz xSmall GPT-2 weights for ONNX Runtime CPU."""
 import argparse
 import json
 from pathlib import Path
@@ -16,8 +16,10 @@ def export(folder, destination, *, zenz=False):
                     vocab_size=32000, activation_function='gelu_new')
     if zenz:
         expected.update(vocab_size=6000, n_positions=1024)
+    elif config.get('n_layer') == 12:
+        expected.update(n_layer=12, n_embd=768, n_head=12)
     if any(config.get(k) != v for k, v in expected.items()):
-        raise ValueError('Unexpected GPT-2 xSmall configuration')
+        raise ValueError('Unexpected GPT-2 configuration')
     checkpoint = safe_open(folder / 'model.safetensors', framework='numpy')
     nodes, weights, inputs, outputs = [], [], [], []
 
@@ -47,12 +49,12 @@ def export(folder, destination, *, zenz=False):
     for i in range(config['n_layer']):
         key = f'h.{i}.'
         past, present, attention = f'past{i}', f'present{i}', f'att{i}'
-        inputs.append(helper.make_tensor_value_info(past, T.FLOAT, [2, 1, 8, 'past', 64]))
-        outputs.append(helper.make_tensor_value_info(present, T.FLOAT, [2, 1, 8, 'total', 64]))
+        inputs.append(helper.make_tensor_value_info(past, T.FLOAT, [2, 1, config["n_head"], 'past', 64]))
+        outputs.append(helper.make_tensor_value_info(present, T.FLOAT, [2, 1, config["n_head"], 'total', 64]))
         args = [norm(x, key + 'ln_1'), weight(key + 'attn.c_attn.weight'),
                 weight(key + 'attn.c_attn.bias'), '', past]
         nodes.append(helper.make_node('Attention', args, [attention, present], name=attention,
-                                      domain='com.microsoft', num_heads=8, unidirectional=1))
+                                      domain='com.microsoft', num_heads=config["n_head"], unidirectional=1))
         x = op('Add', x, linear(attention, key + 'attn.c_proj'))
         y = linear(norm(x, key + 'ln_2'), key + 'mlp.c_fc')
         y = op('FastGelu', y, domain='com.microsoft')

@@ -108,6 +108,17 @@ class CompletionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Config(completion_max_chars=value)
 
+    def test_completion_switch_disables_only_prediction(self):
+        self.assertTrue(Config().completion_enabled)
+        self.assertFalse(Config().completion_active)
+        self.assertTrue(Config(completion_model_path='model').completion_active)
+        disabled = Config(completion_model_path='model', completion_enabled=False)
+        self.assertFalse(disabled.completion_active)
+        self.assertTrue(disabled.preview_enabled)
+        for value in (0, 1, 'false', None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                Config(completion_enabled=value)
+
     def test_adaptive_completion(self):
         self.assertEqual(list(blocks(['に', 'に行く。次'])), ['に', '行く。'])
         self.assertEqual(list(blocks(['あ' * 16])), ['あ' * 16])
@@ -568,6 +579,72 @@ class CompletionTests(unittest.TestCase):
                 patch('kana_rewriter.preview_window.PreviewWindow', return_value=window) as create:
             worker.return_value.update.return_value = ()
             _preview_window(Config(completion_model_path='model', context_chars=2), connection, reader)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows preview')
+    def test_disabled_prediction_keeps_conversion_preview_without_worker(self):
+        window, connection = Mock(), Mock()
+        window.user.GetForegroundWindow.return_value = 1
+        connection.poll.return_value = False
+        sentinel = Mock()
+        window.choose = sentinel
+
+        def reader(config, output, stop):
+            target = PreviewTarget('前の', 'さんぽ', '後', reading_text='さんぽ')
+            output['value'] = (time.monotonic(), ('key', target, 10, 20, 1, (FIELD.target, 4, 1)))
+
+        def run():
+            poll = create.call_args.args[0]
+            poll()
+            window.show.assert_called_once_with('', 10, 20, 'さんぽ')
+
+        window.run.side_effect = run
+        with patch.dict(sys.modules, {'comtypes': Mock()}), \
+                patch('kana_rewriter.preview.threading.Thread', side_effect=lambda target, **kw: Mock(start=target)), \
+                patch('kana_rewriter.completion.Predictions') as worker, \
+                patch('kana_rewriter.completion.PromptWindow') as prompt_window, \
+                patch('kana_rewriter.preview_window.PreviewWindow', return_value=window) as create:
+            _preview_window(Config(completion_model_path='model', completion_enabled=False,
+                                   context_chars=2), connection, reader)
+        worker.assert_not_called()
+        prompt_window.for_config.assert_not_called()
+        self.assertIs(window.choose, sentinel)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'Windows preview')
+    def test_disabled_prediction_ignores_choices_and_skips_completion_context(self):
+        import ctypes
+        from kana_rewriter import winapi as win
+        from kana_rewriter.__main__ import run_windows
+
+        def messages(pointer, *args):
+            msg = ctypes.cast(pointer, ctypes.POINTER(win.W.MSG)).contents
+            msg.message, msg.wParam = 0x0312, 3
+            return 1
+
+        first = True
+        def peek(pointer, *args):
+            nonlocal first
+            if first:
+                first = False
+                return 0
+            return messages(pointer)
+
+        with patch.object(win.user, 'RegisterHotKey', return_value=1), \
+                patch.object(win.user, 'UnregisterHotKey'), \
+                patch.object(win.user, 'PeekMessageW', side_effect=peek), \
+                patch.object(win, 'MessageWaiter'), patch('builtins.print'), \
+                patch('kana_rewriter.direct.Desktop'), \
+                patch('kana_rewriter.auto_ime.AutoImeMonitor') as monitor, \
+                patch('kana_rewriter.tsf_edit.TsfCommitEditor') as editor, \
+                patch('kana_rewriter.preview.LivePreview') as preview:
+            monitor.return_value.take.return_value = None
+            preview.return_value.caret_source = None
+            config = Config(completion_model_path='model', completion_enabled=False,
+                            auto_replace_on_ime_commit=True, hotkey_quit='Ctrl+Alt+Q')
+            self.assertEqual(run_windows(Mock(), config, preview=True), 0)
+            preview.return_value.take_choice.assert_not_called()
+            self.assertIsNone(preview.return_value.caret_source)
+            editor.assert_called_once_with(config.tsf_edit_path, 0)
+            editor.return_value.apply_choice.assert_not_called()
 
 class PhraseTests(unittest.TestCase):
     def test_opt_in(self):

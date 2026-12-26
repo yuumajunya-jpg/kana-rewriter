@@ -5,6 +5,7 @@ context_chars = 32
 zenz_kv = "context"
 inference_threads = 2
 preview_enabled = true
+completion_enabled = true  # falseで続き予測（青い候補）だけを停止
 auto_replace_on_ime_commit = true
 hotkey_line = "Ctrl+Enter"
 hotkey_selection = "Ctrl+Shift+Enter"

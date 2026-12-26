@@ -79,7 +79,7 @@ class PreviewStream:
         # advance epoch; real window/thread changes clear the stream in reader.
         session = (focus.target, focus.tid, self.epoch)
         snapshot = ((session, target), target, *self.position, focus.target[0], session)
-        if getattr(config, 'completion_model_path', ''):
+        if getattr(config, 'completion_active', False):
             return (*snapshot, self.tick if self.single else 0)
         return snapshot
 

@@ -382,7 +382,7 @@ def _preview_window(config, connection, snapshot_reader=_read_snapshots, diagnos
                 window.close()
     window = PreviewWindow(poll)
     shared['wake'] = window.request_poll
-    if getattr(config, 'completion_model_path', ''):
+    if getattr(config, 'completion_active', False):
         from functools import partial
         from .completion import Predictions, PromptWindow, load_predictor
         prompt_window = PromptWindow.for_config(config)
@@ -432,7 +432,7 @@ class LivePreview:
             kind, detail = self.connection.recv()
             if kind != 'ready':
                 raise RuntimeError('プレビューUI起動失敗: ' + str(detail))
-            if config.completion_model_path:
+            if getattr(config, 'completion_active', False):
                 from ctypes import wintypes as W
                 post = C.WinDLL('user32').PostMessageW
                 post.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]

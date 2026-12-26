@@ -39,6 +39,12 @@ model_format = "jinen_v2"
         self.assertEqual(example.model_format, Config().model_format)
         self.assertTrue(Config().model_path.endswith("zenz-v3.2-xsmall/ggml-model-Q5_K_M.gguf"))
 
+    def test_completion_can_be_disabled_from_settings(self):
+        config = self.load('completion_model_path = "model"\ncompletion_enabled = false\n')
+        self.assertFalse(config.completion_enabled)
+        self.assertFalse(config.completion_active)
+        self.assertTrue(config.preview_enabled)
+
     def test_existing_local_inference_settings_remain_loadable(self):
         config = self.load('''backend = "llama_cpp"
 endpoint = "http://127.0.0.1:8080/v1/completions"

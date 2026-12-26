@@ -1,0 +1,20 @@
+# 変換は従来のONNX。続き予測はLFM2.5-JP。
+model_format = "zenz_v3_2"
+model_path = "models/onnx/zenz.onnx"
+completion_model_path = "models/LFM2.5-1.2B-JP-202606-Q4_K_M.gguf"
+context_chars = 32
+zenz_kv = "context"
+completion_split_punctuation = true
+inference_threads = 2
+
+preview_enabled = true
+auto_replace_on_ime_commit = true
+hotkey_line = "Ctrl+Enter"
+hotkey_selection = "Ctrl+Shift+Enter"
+hotkey_quit = ""
+
+completion_business = false
+completion_min_probability = 0.15
+completion_context_chars = 80
+completion_threads = 4
+completion_lora_path = "models/mail-half.gguf"

@@ -8,7 +8,7 @@ completion_split_punctuation = true
 inference_threads = 2
 
 preview_enabled = true
-auto_replace_on_ime_commit = false
+auto_replace_on_ime_commit = true
 hotkey_line = "Ctrl+Enter"
 hotkey_selection = "Ctrl+Shift+Enter"
 hotkey_quit = ""

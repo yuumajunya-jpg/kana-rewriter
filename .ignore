@@ -1,0 +1,6 @@
+# Keep historical sources out of default ripgrep searches. Git still sees them.
+/experiments/
+/docs/history/
+/docs/legacy/
+/local-archive/
+/.codex-attachments/

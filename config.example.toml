@@ -5,8 +5,11 @@ context_chars = 64 # 文脈の最大文字数
 conversion_delimiters = "。" # Kで左へ走査するときの区切り。各文字を区切りとして扱う
 stop_at_kanji = true # Kの走査を漢字・カタカナで止める
 # 続き予測を使う場合はコメントを外す（READMEの追加セットアップを参照）
+# completion_min_probability = 0.15
+# completion_max_chars = 16
 # completion_model_path = "models/japanese-gpt2-xsmall"
 preview_enabled = true # 入力欄付近の変換プレビュー（--no-previewで一時無効化）
+completion_enabled = true # 続き予測（青い候補）の表示。falseで変換プレビューを残して予測だけ停止
 trailing_punctuation = "。、？！?!,.，．" # カーソル直前で飛ばして保持する記号。区切りとは別設定
 hotkey_line = "Ctrl+Enter" # カーソル左の区切りまで変換
 hotkey_selection = "Ctrl+Shift+Enter" # 選択範囲を変換

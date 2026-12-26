@@ -239,6 +239,18 @@ class PreviewTests(unittest.TestCase):
         self.assertEqual(display.result, '散歩')
         self.assertEqual(display.reading, 'さんぽ')
 
+    def test_prediction_switch_controls_composition_tick(self):
+        from kana_rewriter.commit_state import Focus
+        focus = Focus((1, 2, 3), (10,), 4)
+        stream = PreviewStream()
+        stream.observe(dict(kind=3, active=1, text='さんぽ', position_valid=1,
+                            left=10, right=20, top=10, bottom=30, tick=7, composition_tick=9))
+        enabled = stream.snapshot(focus, Config(completion_model_path='model'))
+        disabled = stream.snapshot(focus, Config(completion_model_path='model',
+                                                completion_enabled=False))
+        self.assertEqual(enabled[-1], 7)
+        self.assertEqual(len(enabled), len(disabled) + 1)
+
     def test_uses_same_caret_boundaries_and_retains_punctuation(self):
         text = 'コーヒーをのむ。後ろ'
         caret = len('コーヒーをのむ。')

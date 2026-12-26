@@ -27,6 +27,7 @@ class Config:
     hotkey_quit: str = ""
     auto_replace_on_ime_commit: bool = False
     preview_enabled: bool = True
+    completion_enabled: bool = True
     completion_model_path: str = ""
     tsf_edit_path: str = ""
     edit_backend: str = "auto"
@@ -52,6 +53,10 @@ class Config:
     @property
     def prediction_chars(self):
         return self.context_chars if self.completion_context_chars is None else self.completion_context_chars
+
+    @property
+    def completion_active(self):
+        return self.completion_enabled and bool(self.completion_model_path)
 
     def __post_init__(self):
         if not isinstance(self.completion_minicpm_tokenizer, str):
@@ -88,6 +93,8 @@ class Config:
             raise ValueError("completion_model_pathはモデルのフォルダーまたは空文字列です")
         if type(self.preview_enabled) is not bool:
             raise ValueError("preview_enabledは真偽値です")
+        if type(self.completion_enabled) is not bool:
+            raise ValueError("completion_enabledは真偽値です")
         if type(self.auto_replace_on_ime_commit) is not bool:
             raise ValueError("auto_replace_on_ime_commitは真偽値です")
         if not isinstance(self.tsf_edit_path, str):
